@@ -12,6 +12,7 @@
 uint32_t g_millis = 0;
 int g_relay = 0;
 bool g_quiet = true;
+bool g_pump = false;
 uint8_t g_fault = 0;
 SerialStub Serial;
 
@@ -21,8 +22,6 @@ EEPROMStub EEPROM;
 WiFiStub WiFi;
 #include "ESP8266mDNS.h"
 MDNSStub MDNS;
-#include "Updater.h"
-UpdaterStub Update;
 #include "MQTT.h"
 std::vector<std::pair<std::string, std::string>> g_published;
 
@@ -318,12 +317,16 @@ void scenarioRunaway() {
 
 void scenarioSensorFault() {
   setup();
-  settle(10);
+  post(handleSetvals, {{"warmup", "0"}});
+  settle(12);
+  CHECK(ready, "Ready before the fault");
   g_fault = 0x80;
   bool relayOn = false;
   runFor(5, [&] { relayOn |= g_relay != 0; });
   CHECK(!relayOn && strcmp(modeName(), "sensor_fault") == 0,
         "sensor fault: heater off, mode %s", modeName());
+  CHECK(!ready && !jsonTrue(buildStatusJson(), "Ready"),
+        "not Ready while the sensor is faulted");
   g_fault = 0;
   runFor(5);
   CHECK(mode == MODE_PID && !sensorFaulted(), "recovers when sensor does");
@@ -350,13 +353,59 @@ void scenarioAutotune() {
   CHECK(hi - lo < 1.0, "steady band with tuned gains %.2f .. %.2f", lo, hi);
 }
 
+// Request line arriving at the web server; returns false if no hook is set
+bool request(const char *method, const char *url) {
+  if (!server.hook) return false;
+  server.hook(method, url, nullptr, nullptr);
+  return true;
+}
+
 void scenarioOta() {
   setup();
   runUntil([] { return g_relay != 0; }, 30);
   CHECK(g_relay != 0, "heater on during heat-up");
-  CHECK((bool)Update.cb, "upload progress hook registered");
-  if (Update.cb) Update.cb(4096, 400000);
-  CHECK(g_relay == 0 && duty == 0, "heater forced off while flashing");
+  CHECK(request("GET", "/json") && g_relay != 0,
+        "other requests leave the heater alone");
+  request("GET", "/update");
+  CHECK(g_relay != 0, "upload page leaves the heater alone");
+  request("POST", "/update");
+  CHECK(g_relay == 0 && duty == 0,
+        "heater forced off before the upload body is read");
+}
+
+// Built with BREW_SENSE_PIN set: shots come from the pump input
+void scenarioPump() {
+  setup();
+  settle();
+  // Keep the pump on well past the boost and the boiler's recovery: one
+  // shot, boosted once
+  int boosts = 0;
+  bool wasBoost = false;
+  g_pump = true;
+  flow = 6;
+  runFor(30, [&] {
+    if (mode == MODE_BOOST && !wasBoost) boosts++;
+    wasBoost = mode == MODE_BOOST;
+  });
+  flow = 0;
+  runFor(90, [&] {
+    if (mode == MODE_BOOST && !wasBoost) boosts++;
+    wasBoost = mode == MODE_BOOST;
+  });
+  g_pump = false;
+  runFor(4 * 60);
+  CHECK(boosts == 1, "one boost for one pump run (%d)", boosts);
+  CHECK(published(SHOT_TOPIC).size() == 1, "one shot event (%zu)",
+        published(SHOT_TOPIC).size());
+
+  g_pump = true;
+  flow = 6;
+  runFor(28);
+  flow = 0;
+  g_pump = false;
+  runFor(5 * 60);
+  CHECK(published(SHOT_TOPIC).size() == 2, "next pump run is a new shot (%zu)",
+        published(SHOT_TOPIC).size());
 }
 
 int main(int argc, char **argv) {
@@ -373,6 +422,7 @@ int main(int argc, char **argv) {
   else if (s == "sensorfault") scenarioSensorFault();
   else if (s == "autotune") scenarioAutotune();
   else if (s == "ota") scenarioOta();
+  else if (s == "pump") scenarioPump();
   else {
     fprintf(stderr, "unknown scenario '%s'\n", s.c_str());
     return 2;

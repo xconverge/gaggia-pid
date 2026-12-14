@@ -48,9 +48,15 @@ try:
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="espresso-plot")
 except AttributeError:
     client = mqtt.Client(client_id="espresso-plot")
+def on_connect(client, *_):
+    # Subscribe here, not once after connect(), so the subscription is
+    # restored when paho reconnects (signature differs between API versions)
+    client.subscribe(args.topic)
+
+
+client.on_connect = on_connect
 client.on_message = on_message
 client.connect(args.host, args.port)
-client.subscribe(args.topic)
 client.loop_start()
 
 fig, (ax_t, ax_o) = plt.subplots(2, 1, sharex=True, height_ratios=[2, 1])

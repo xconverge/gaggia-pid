@@ -21,11 +21,12 @@ void simAdvance(uint32_t ms);
 extern uint32_t g_millis;
 extern int g_relay;
 extern bool g_quiet;
+extern bool g_pump;  // brew sense input active (pulls the pin LOW)
 inline uint32_t millis() { return g_millis; }
 inline void delay(unsigned long ms) { simAdvance(ms); }
 inline void pinMode(uint8_t, uint8_t) {}
 inline void digitalWrite(uint8_t pin, uint8_t v) { if (pin == 0) g_relay = v; }
-inline int digitalRead(uint8_t) { return HIGH; }
+inline int digitalRead(uint8_t) { return g_pump ? LOW : HIGH; }
 class String {
  public:
   std::string s;
@@ -41,6 +42,7 @@ class String {
   void trim() { while (!s.empty() && isspace(s.back())) s.pop_back(); while (!s.empty() && isspace(s[0])) s.erase(0, 1); }
   unsigned length() const { return s.size(); }
   const char *c_str() const { return s.c_str(); }
+  bool operator==(const char *o) const { return s == o; }
   String &operator+=(const String &o) { s += o.s; return *this; }
   String &operator+=(const char *o) { s += o; return *this; }
 };

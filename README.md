@@ -131,12 +131,15 @@ time-proportioned over a 5 s window.
 
 **Shot detection and brew boost.** A shot is detected when the boiler is near
 the setpoint and the temperature falls faster than `boostslope` °F/s (cold
-water coming in), or from `BREW_SENSE_PIN` if a pump/brew-switch input is
-wired (e.g. an optocoupler, active low). With boost on, the heater then runs
-at 100 % for up to `boostms` and hands back to the PID at its pre-shot output.
-`boost=0` turns off the boost only; shots are still detected and reported.
-A second shot is picked up once the boiler has risen 2 °F off the previous
-shot's low, so back-to-back shots each count.
+water coming in). With boost on, the heater then runs at 100 % for up to
+`boostms` and hands back to the PID at its pre-shot output. `boost=0` turns
+off the boost only; shots are still detected and reported. A second shot is
+picked up once the boiler has risen 2 °F off the previous shot's low, so
+back-to-back shots each count.
+
+If a pump/brew-switch input is wired (e.g. an optocoupler, active low), set
+`BREW_SENSE_PIN` in the sketch or `#define` it in `secrets.h`. Each time the
+pump switches on is then one shot, and the temperature slope isn't used.
 
 **Ready and warm-up.** The boiler gets to temperature well before the group
 head does. `Ready` stays false until `warmup` minutes (default 15) after
@@ -197,9 +200,9 @@ Suggested order:
 
 `test/` compiles the real sketch on your computer against small stand-ins
 for the Arduino libraries and runs it against a thermal model of the boiler:
-heat-up, warm-up, shots with and without boost, back-to-back shots, steam
-(endpoint and physical switch), runaway and sensor faults, autotune, settings
-validation and the firmware-upload heater cut-off.
+heat-up, warm-up, shots with and without boost, back-to-back shots,
+pump-sense shots, steam (endpoint and physical switch), runaway and sensor
+faults, autotune, settings validation and the firmware-upload heater cut-off.
 
 ```
 make -C test

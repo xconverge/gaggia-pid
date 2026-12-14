@@ -3,15 +3,20 @@ CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter
 
 SCENARIOS = settings heatup warmstart shot noboost backtoback steam runaway \
             sensorfault autotune ota
+# Run against a build with the pump-sense input enabled
+PUMP_SCENARIOS = pump
 BUILD = build
 SKETCH = ../project/project.ino ../project/PidController.h \
          ../project/RelayAutotune.h
 
 .PHONY: test clean
 
-test: $(BUILD)/sim
+test: $(BUILD)/sim $(BUILD)/sim_pump
 	@fail=0; for s in $(SCENARIOS); do \
 	  echo "== $$s"; $(BUILD)/sim $$s || fail=1; \
+	done; \
+	for s in $(PUMP_SCENARIOS); do \
+	  echo "== $$s"; $(BUILD)/sim_pump $$s || fail=1; \
 	done; \
 	if [ $$fail = 0 ]; then echo "All scenarios passed"; \
 	else echo "FAILURES"; fi; exit $$fail
@@ -23,6 +28,9 @@ $(BUILD)/sim: sim.cpp secrets.h $(wildcard stubs/*.h) $(SKETCH)
 	mkdir -p $(BUILD)/src
 	cp $(SKETCH) secrets.h $(BUILD)/src/
 	$(CXX) $(CXXFLAGS) -I stubs -I $(BUILD)/src sim.cpp -o $@
+
+$(BUILD)/sim_pump: $(BUILD)/sim
+	$(CXX) $(CXXFLAGS) -DBREW_SENSE_PIN=5 -I stubs -I $(BUILD)/src sim.cpp -o $@
 
 clean:
 	rm -rf $(BUILD)

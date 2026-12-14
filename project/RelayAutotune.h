@@ -22,6 +22,7 @@ class RelayAutotune {
   void start(float setpoint, float baseOutput, float step, float hysteresis,
              uint32_t nowMs) {
     setpoint_ = setpoint;
+    base_ = baseOutput;
     high_ = fminf(100.0f, baseOutput + step);
     low_ = fmaxf(0.0f, baseOutput - step);
     hyst_ = hysteresis;
@@ -107,6 +108,8 @@ class RelayAutotune {
   float ki() const { return ki_; }
   float kd() const { return kd_; }
   int cyclesMeasured() const { return nPeriod_; }
+  // Steady-state duty the relay was centred on; the PID resumes from here
+  float baseOutput() const { return base_; }
 
  private:
   void finish() {
@@ -127,7 +130,7 @@ class RelayAutotune {
   }
 
   State state_ = IDLE;
-  float setpoint_ = 0, high_ = 0, low_ = 0, hyst_ = 0;
+  float setpoint_ = 0, base_ = 0, high_ = 0, low_ = 0, hyst_ = 0;
   uint32_t startMs_ = 0;
   bool relayHigh_ = true, first_ = true;
   int switches_ = 0;

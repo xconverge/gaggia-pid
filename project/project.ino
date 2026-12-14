@@ -9,7 +9,6 @@
 #include <ESP8266WiFi.h>
 #include <ESP8266HTTPUpdateServer.h>
 #include <ESP8266mDNS.h>
-#include <Updater.h>
 #include <MQTT.h>  // https://github.com/256dpi/arduino-mqtt
 
 #include "PidController.h"
@@ -32,9 +31,12 @@ const uint8_t MAX_SDI = 13;   // D7
 const uint8_t MAX_CS = 4;     // D2
 
 // Optional brew/pump sense input (e.g. an optocoupler across the pump), active
-// LOW with internal pull-up. -1 disables it and brew detection falls back to
-// watching the temperature slope.
-const int BREW_SENSE_PIN = -1;
+// LOW with internal pull-up. When wired, a shot starts when the pump switches
+// on. -1 disables it and shots are detected from the temperature slope instead.
+// Can also be defined in secrets.h.
+#ifndef BREW_SENSE_PIN
+#define BREW_SENSE_PIN -1
+#endif
 
 // Rref resistor: 430.0 for PT100, 4300.0 for PT1000
 const float RREF = 430.0f;
@@ -208,6 +210,8 @@ uint32_t boostStartMs = 0;
 float boostSavedOutput = 0;
 
 // Shot tracking
+bool pumpWasOn = false;
+bool pumpStarted = false;  // pump switched on this tick (brew sense pin)
 bool shotActive = false;
 bool shotRecovered = false;
 bool shotBoosted = false;
@@ -233,6 +237,8 @@ bool inBand = false;
 uint32_t inBandSinceMs = 0;
 bool ready = false;
 bool warmStart = false;
+// Latched so the warm-up doesn't restart when millis() wraps (~49.7 days)
+bool warmupDone = false;
 
 // Network
 bool wifiWasConnected = false;
@@ -508,23 +514,33 @@ float steamDuty(float t) {
   return steamHeating ? 100.0f : 0.0f;
 }
 
-bool brewSenseActive() {
-  return BREW_SENSE_PIN >= 0 && digitalRead(BREW_SENSE_PIN) == LOW;
+// Called every tick so a pump switch-on is seen as an edge: the pin stays
+// active for the whole shot and must not start a new shot each tick.
+void updatePumpSense() {
+#if BREW_SENSE_PIN >= 0
+  const bool on = digitalRead(BREW_SENSE_PIN) == LOW;
+  pumpStarted = on && !pumpWasOn;
+  pumpWasOn = on;
+#endif
 }
 
-// A new shot can be detected when none is being tracked, or once the previous
-// one is clearly recovering (temperature back up off its low), so a second
-// shot pulled during recovery is still caught but a single long shot isn't
-// counted twice
 bool shotStarting(float t) {
+  // Not while cooling down from steam (flushing would look like a shot)
+  if (t > settings.setpoint + SHOT_BAND_ABOVE_F) return false;
+#if BREW_SENSE_PIN >= 0
+  // The pump input is authoritative when wired
+  return pumpStarted;
+#else
+  // A new shot can be detected when none is being tracked, or once the
+  // previous one is clearly recovering (temperature back up off its low), so
+  // a second shot pulled during recovery is still caught but a single long
+  // shot isn't counted twice
   if (shotActive && !shotRecovered && t < shotMinTemp + SHOT_REARM_RISE_F) {
     return false;
   }
-  // Not while cooling down from steam (flushing would look like a shot)
-  if (t > settings.setpoint + SHOT_BAND_ABOVE_F) return false;
-  if (brewSenseActive()) return true;
   if (t < settings.setpoint - SHOT_BAND_BELOW_F) return false;
   return slopeFps <= -settings.boostSlope;
+#endif
 }
 
 void publishShot() {
@@ -623,10 +639,14 @@ void noteFirstReading(float t) {
 }
 
 uint32_t warmupRemainingS() {
-  if (warmStart) return 0;
+  if (warmStart || warmupDone) return 0;
   const uint32_t warmupMs = settings.warmupMin * 60000UL;
   const uint32_t up = millis();
-  return up >= warmupMs ? 0 : (warmupMs - up) / 1000;
+  if (up >= warmupMs) {
+    warmupDone = true;
+    return 0;
+  }
+  return (warmupMs - up) / 1000;
 }
 
 void updateReady(uint32_t nowMs, float t) {
@@ -650,15 +670,21 @@ void controlTick(uint32_t nowMs) {
   if (mode == MODE_STEAM && nowMs - steamStartMs >= steamDurationMs) {
     endSteam(nowMs);
   }
+  updatePumpSense();
 
   float t;
   if (!readSensor(t)) {
     if (sensorFaultCount < 255) sensorFaultCount++;
     duty = 0;
     setHeater(false);
-    if (sensorFaulted() && mode == MODE_AUTOTUNE) {
-      autotune.cancel();
-      mode = MODE_PID;
+    if (sensorFaulted()) {
+      // updateReady() isn't reached while the sensor is down
+      inBand = false;
+      ready = false;
+      if (mode == MODE_AUTOTUNE) {
+        autotune.cancel();
+        mode = MODE_PID;
+      }
     }
     return;
   }
@@ -700,10 +726,10 @@ void controlTick(uint32_t nowMs) {
         } else {
           Serial.println("Autotune result out of range, discarded");
         }
-        resumePid(nowMs, duty);
+        resumePid(nowMs, autotune.baseOutput());
       } else if (autotune.state() != RelayAutotune::RUNNING) {
         Serial.println("Autotune failed");
-        resumePid(nowMs, duty);
+        resumePid(nowMs, autotune.baseOutput());
       }
       break;
 
@@ -1003,7 +1029,7 @@ void handleAutotuneStart() {
 void handleAutotuneStop() {
   if (mode == MODE_AUTOTUNE) {
     autotune.cancel();
-    resumePid(millis(), duty);
+    resumePid(millis(), autotune.baseOutput());
   }
   server.send(200, "text/plain", "Autotune stopped.\n");
 }
@@ -1098,7 +1124,10 @@ void setup() {
   Serial.println();
   Serial.println("Gaggia PID " FIRMWARE_VERSION " starting");
 
-  if (BREW_SENSE_PIN >= 0) pinMode(BREW_SENSE_PIN, INPUT_PULLUP);
+#if BREW_SENSE_PIN >= 0
+  pinMode(BREW_SENSE_PIN, INPUT_PULLUP);
+  pumpWasOn = digitalRead(BREW_SENSE_PIN) == LOW;
+#endif
 
   thermo.begin(MAX31865_3WIRE);
 
@@ -1140,14 +1169,21 @@ void setup() {
 #ifdef OTA_PASSWORD
   // Firmware upload over HTTP. Only needs this device to be reachable, unlike
   // ArduinoOTA, which needs mDNS discovery and a connection back to the
-  // uploading machine. The control loop keeps running during the upload and
-  // the device reboots into the new image when it completes.
+  // uploading machine. The device reboots into the new image when it
+  // completes.
   httpUpdater.setup(&server, "/update", "admin", OTA_PASSWORD);
-  // The upload is read inside a single handleClient() call, so the control
-  // loop is blocked for its duration. Keep the heater off while flashing.
-  Update.onProgress([](size_t, size_t) {
-    duty = 0;
-    setHeater(false);
+  // The whole upload is read inside a single handleClient() call, so the
+  // control loop is blocked for its duration and the SSR would hold its last
+  // state. Switch the heater off before the body is read. This has to be a
+  // request hook: Update.onProgress() is never called, because the updater
+  // writes with Update.write(), which doesn't report progress.
+  server.addHook([](const String &method, const String &url, WiFiClient *,
+                    ESP8266WebServer::ContentTypeFunction) {
+    if (method == "POST" && url == "/update") {
+      duty = 0;
+      setHeater(false);
+    }
+    return ESP8266WebServer::CLIENT_REQUEST_CAN_CONTINUE;
   });
 #else
   Serial.println("OTA_PASSWORD not set, firmware upload disabled");
