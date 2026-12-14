@@ -5,17 +5,23 @@ cards:
         name: Boiler Temp
         type: entity
         unit: F
-      - entity: sensor.espresso_runtime
-        icon: 'hass:clock'
-        name: Controller Runtime
+      - entity: binary_sensor.espresso_ready
+        icon: 'mdi:coffee'
+        name: Ready
         type: entity
-        unit: Minutes
+      - entity: sensor.espresso_mode
+        icon: 'mdi:state-machine'
+        name: Mode
+        type: entity
     type: horizontal-stack
   - entities:
       - entity: switch.smart_outlet
         icon: 'mdi:coffee'
         name: Smart Outlet
         state_color: true
+      - entity: sensor.espresso_runtime
+        icon: 'hass:clock'
+        name: Controller Runtime
     show_header_toggle: false
     title: Espresso Machine
     type: entities
@@ -23,6 +29,11 @@ cards:
     entities:
       - entity: sensor.espresso_actual_temp
       - entity: sensor.espresso_setpoint
+    refresh_interval: 0
+    hours_to_show: 1
+  - type: history-graph
+    entities:
+      - entity: sensor.espresso_heater_output
     refresh_interval: 0
     hours_to_show: 1
 type: vertical-stack

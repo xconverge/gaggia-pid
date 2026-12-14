@@ -1,14 +1,36 @@
-- platform: mqtt
-  name: espresso runtime
-  state_topic: "espresso/status"
-  value_template: "{{ ( value_json.Uptime / 60 )| round(0)  }}"
-- platform: mqtt
-  name: espresso setpoint
-  state_topic: "espresso/status"
-  value_template: "{{ value_json.Setpoint }}"
-  unit_of_measurement: 'degrees'
-- platform: mqtt
-  name: espresso actual temp
-  state_topic: "espresso/status"
-  value_template: "{{ value_json.ActualTemp }}"
-  unit_of_measurement: 'degrees'
+# Add under `mqtt:` in configuration.yaml (modern MQTT YAML format).
+# Entity ids match v1 (sensor.espresso_actual_temp, sensor.espresso_setpoint,
+# sensor.espresso_runtime) so history is kept. The availability topic makes the
+# sensors go "unavailable" when the machine is switched off instead of holding
+# their last value.
+sensor:
+  - name: espresso runtime
+    state_topic: "espresso/status"
+    availability_topic: "espresso/availability"
+    value_template: "{{ (value_json.Uptime / 60) | round(0) }}"
+    unit_of_measurement: "min"
+  - name: espresso setpoint
+    state_topic: "espresso/status"
+    availability_topic: "espresso/availability"
+    value_template: "{{ value_json.Setpoint }}"
+    unit_of_measurement: "degrees"
+  - name: espresso actual temp
+    state_topic: "espresso/status"
+    availability_topic: "espresso/availability"
+    value_template: "{{ value_json.ActualTemp }}"
+    unit_of_measurement: "degrees"
+  - name: espresso heater output
+    state_topic: "espresso/status"
+    availability_topic: "espresso/availability"
+    value_template: "{{ value_json.Output }}"
+    unit_of_measurement: "%"
+  - name: espresso mode
+    state_topic: "espresso/status"
+    availability_topic: "espresso/availability"
+    value_template: "{{ value_json.Mode }}"
+
+binary_sensor:
+  - name: espresso ready
+    state_topic: "espresso/status"
+    availability_topic: "espresso/availability"
+    value_template: "{{ 'ON' if value_json.Ready else 'OFF' }}"

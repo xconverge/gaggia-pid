@@ -1,549 +1,1053 @@
+// Gaggia Classic PID controller (ESP8266 + MAX31865 PT100 + SSR)
+//
+// All temperatures are in degrees Fahrenheit.
+
 #include <Adafruit_MAX31865.h>
 #include <ArduinoJson.h>
 #include <EEPROM.h>
 #include <ESP8266WebServer.h>
 #include <ESP8266WiFi.h>
+#include <ESP8266mDNS.h>
 #include <MQTT.h>  // https://github.com/256dpi/arduino-mqtt
-#include <PID_AutoTune_v0.h>
-#include <PID_v1.h>
 
+#include "PidController.h"
+#include "RelayAutotune.h"
 #include "secrets.h"
 
-// hardware pinout
-int relayPin = 0;  // D3
+#define FIRMWARE_VERSION "2.0.0"
 
-int maxCLK = 14;  // D5
-int maxSDO = 12;  // D6
-int maxSDI = 13;  // D7
-int maxCS = 4;    // D2
+#ifndef MQTT_PORT
+#define MQTT_PORT 1883
+#endif
 
-// This will be the temporary steam setpoint
-double temporary_steam_temp = 0;
-// This will be the duration in milliseconds for the temporary steam setpoint
-unsigned long temporary_steam_duration = 0;
-// This will be the time in milliseconds when the temporary steam setpoint was
-// set
-unsigned long temporary_steam_start_time = 0;
+// ---------------------------------------------------------------------------
+// Hardware
+// ---------------------------------------------------------------------------
+const uint8_t RELAY_PIN = 0;  // D3
+const uint8_t MAX_CLK = 14;   // D5
+const uint8_t MAX_SDO = 12;   // D6
+const uint8_t MAX_SDI = 13;   // D7
+const uint8_t MAX_CS = 4;     // D2
 
-// Bang-bang steam hysteresis (deg F)
-// Heater turns ON when temp <= (steamTemp - STEAM_BANG_HYST_F)
-// and OFF when temp >= steamTemp (one-sided band)
-const double STEAM_BANG_HYST_F = 5.0;
+// Optional brew/pump sense input (e.g. an optocoupler across the pump), active
+// LOW with internal pull-up. -1 disables it and brew detection falls back to
+// watching the temperature slope.
+const int BREW_SENSE_PIN = -1;
 
-// This will be the current desired setpoint
-double tempDesired = 220;
+// Rref resistor: 430.0 for PT100, 4300.0 for PT1000
+const float RREF = 430.0f;
+// Nominal 0 C resistance: 100.0 for PT100, 1000.0 for PT1000
+const float RNOMINAL = 100.0f;
 
-// This is the actual PID setpoint, it is usually set to the tempDesired value
-// but can be overridden temporarily with the temporary_steam_temp
-double currentPIDSetpoint = tempDesired;
+// ---------------------------------------------------------------------------
+// Timing
+// ---------------------------------------------------------------------------
+// Control loop period. Each MAX31865 one-shot read blocks for ~75 ms, so the
+// sensor is read once per tick rather than every loop().
+const uint32_t SAMPLE_MS = 500;
+// Time-proportioning window for the SSR
+const uint32_t PWM_WINDOW_MS = 5000;
+const uint32_t PWM_MIN_ON_MS = 100;
+const uint32_t STATUS_INTERVAL_MS = 1000;
+// Derivative low-pass filter time constant
+const float D_FILTER_TAU_S = 2.0f;
 
-// This will be the latest actual reading
-double tempActual = 0;
+// ---------------------------------------------------------------------------
+// Limits and safety
+// ---------------------------------------------------------------------------
+// Heater is always forced off at/above this temperature
+const float MAX_BOILER_TEMP_F = 315.0f;
+const float BREW_SETPOINT_MIN_F = 1.0f;
+const float BREW_SETPOINT_MAX_F = 221.1f;
+const float STEAM_SETPOINT_MAX_F = 305.0f;
+const float STEAM_DURATION_MAX_S = 20.0f * 60.0f;
 
-// Safety value, will always turn off the relay if this is exceeded
-double maxBoilerTemp = 315;
+// Readings outside this range are treated as sensor faults
+const float SENSOR_MIN_F = 32.0f;
+const float SENSOR_MAX_F = 400.0f;
+// Consecutive failed reads before the sensor is reported as faulted (the heater
+// is switched off on every failed read regardless)
+const uint8_t SENSOR_FAULTS_BEFORE_FLAG = 3;
 
-// PID PWM Window in milliseconds
-const int WindowSize = 5000;
+// Thermal runaway: if the heater duty stays at/above RUNAWAY_DUTY for
+// RUNAWAY_WINDOW_MS and the temperature rises less than RUNAWAY_MIN_RISE_F, the
+// sensor is probably not reading the boiler. Latch the heater off until
+// POST /reset or a power cycle. A continuous hot-water draw of 5+ minutes
+// could also trip this.
+const float RUNAWAY_DUTY = 90.0f;
+const uint32_t RUNAWAY_WINDOW_MS = 5UL * 60UL * 1000UL;
+const float RUNAWAY_MIN_RISE_F = 5.0f;
 
-// Define the PID tuning Parameters
-double Kp = 4.5;
-double Ki = 0.125;
-double Kd = 0.2;
+// Gain ranges accepted by /set and when loading from EEPROM
+const float KP_MAX = 100.0f;
+const float KI_MAX = 10.0f;
+const float KD_MAX = 500.0f;
 
-// Use software SPI: CS, DI, DO, CLK
-Adafruit_MAX31865 thermo = Adafruit_MAX31865(maxCS, maxSDI, maxSDO, maxCLK);
+// ---------------------------------------------------------------------------
+// Steam (via /steam endpoint)
+// ---------------------------------------------------------------------------
+// Heater on at or below (target - STEAM_HYST_F)
+const float STEAM_HYST_F = 5.0f;
+// Heater off once (temp + rise rate * STEAM_ANTICIPATION_S) reaches target,
+// to compensate for element lag
+const float STEAM_ANTICIPATION_S = 4.0f;
 
-// The value of the Rref resistor. Use 430.0 for PT100 and 4300.0 for PT1000
-float RREF = 430.0;
-// The 'nominal' 0-degrees-C resistance of the sensor
-// 100.0 for PT100, 1000.0 for PT1000
-float RNOMINAL = 100.0;
+// ---------------------------------------------------------------------------
+// Brew boost (feed-forward when a shot starts)
+// ---------------------------------------------------------------------------
+// Slope is measured across this span of samples
+const uint32_t SLOPE_WINDOW_MS = 2000;
+// Only detect a shot when the boiler is within this band of the brew setpoint
+const float BOOST_BAND_BELOW_F = 15.0f;
+const float BOOST_BAND_ABOVE_F = 10.0f;
+// Minimum time between boosts
+const uint32_t BOOST_LOCKOUT_MS = 30000;
 
-// All timers reference the value of now
-unsigned long now = millis();  // This variable is used to keep track of time
+// ---------------------------------------------------------------------------
+// Ready indicator
+// ---------------------------------------------------------------------------
+const float READY_BAND_F = 2.0f;
+const uint32_t READY_HOLD_MS = 60000;
 
+// ---------------------------------------------------------------------------
+// Network
+// ---------------------------------------------------------------------------
+const char *DEVICE_NAME = "espresso";
+const char *STATUS_TOPIC = "espresso/status";
+const char *AVAIL_TOPIC = "espresso/availability";
+const uint32_t MQTT_BACKOFF_MIN_MS = 2000;
+const uint32_t MQTT_BACKOFF_MAX_MS = 60000;
+
+// ---------------------------------------------------------------------------
+// Persistent settings
+// ---------------------------------------------------------------------------
+// Every field is 4 bytes so the struct has no padding (the CRC covers raw
+// bytes).
+struct Settings {
+  uint32_t magic;
+  uint32_t version;
+  float setpoint;
+  float kp;
+  float ki;
+  float kd;
+  float beta;  // setpoint weight: 0 = P on measurement, 1 = P on error
+  uint32_t boostEnabled;
+  float boostSlope;  // deg F/s drop that counts as a shot starting
+  uint32_t boostMs;  // max boost duration
+  uint32_t crc;
+};
+
+const uint32_t SETTINGS_MAGIC = 0x47504944;  // "GPID"
+const uint32_t SETTINGS_VERSION = 2;
+const size_t EEPROM_SIZE = 128;
+static_assert(sizeof(Settings) <= EEPROM_SIZE, "Settings too large");
+
+enum Mode { MODE_PID, MODE_BOOST, MODE_STEAM, MODE_AUTOTUNE, MODE_FAULT };
+
+// ---------------------------------------------------------------------------
+// Globals
+// ---------------------------------------------------------------------------
+Adafruit_MAX31865 thermo(MAX_CS, MAX_SDI, MAX_SDO, MAX_CLK);
 ESP8266WebServer server(80);
-
-// Try to connect to MQTT broker, will disable to false automatically if can't
-// connect to broker
-boolean useMQTT = true;
 WiFiClient net;
-MQTTClient mqttClient;
-unsigned long previousMqttStatsMillis = now;
-unsigned long mqttStatsInterval = 1000;
-String mqttStatusTopicName = "espresso/status";
+MQTTClient mqttClient(1024);
 
-char jsonresult[512];
+PidController pid;
+RelayAutotune autotune;
 
-// PID variables
-// Using P_ON_M mode (
-// http://brettbeauregard.com/blog/2017/06/introducing-proportional-on-measurement/
-// )
-double Input, Output;
-PID myPID(&Input, &Output, &currentPIDSetpoint, Kp, Ki, Kd, P_ON_M, DIRECT);
-double PWMOutput;
-unsigned long windowStartTime;
+Settings settings;
+const char *settingsSource = "defaults";
 
-// PID Autotune parameters
-byte ATuneModeRemember = 2;
-boolean tuning = false;
-PID_ATune aTune(&Input, &Output);
+Mode mode = MODE_PID;
+const char *faultReason = "";
 
-float getTemp() {
-  uint16_t rtd = thermo.readRTD();
+// Sensor
+float tempActual = 0;
+bool haveTemp = false;
+uint8_t sensorFaultCount = 0;
+uint8_t lastFaultCode = 0;
 
-  float temp = thermo.temperature(RNOMINAL, RREF);
+// Temperature history for slope detection
+const int HIST_LEN = 8;
+float histTemp[HIST_LEN];
+uint32_t histMs[HIST_LEN];
+int histHead = 0;
+int histCount = 0;
+float slopeFps = 0;
 
-  // Convert from C to F
-  temp = (9.0 / 5.0) * temp + 32.0;
+// Control
+float duty = 0;  // 0..100
+bool heaterOn = false;
+uint32_t lastSampleMs = 0;
+uint32_t lastPidMs = 0;
+uint32_t windowStartMs = 0;
 
-  bool debugPrints = false;
-  if (debugPrints) {
-    Serial.print("RTD value: ");
-    Serial.println(rtd);
-    float ratio = rtd;
-    ratio /= 32768;
-    Serial.print("Ratio = ");
-    Serial.println(ratio, 8);
-    Serial.print("Resistance = ");
-    Serial.println(RREF * ratio, 8);
-    Serial.print("Temperature = ");
-    Serial.println(temp);
+// Steam
+float steamTarget = 0;
+uint32_t steamStartMs = 0;
+uint32_t steamDurationMs = 0;
+bool steamHeating = false;
+
+// Brew boost
+uint32_t boostStartMs = 0;
+float boostSavedOutput = 0;
+bool boostHasRun = false;
+uint32_t lastBoostEndMs = 0;
+
+// Runaway watchdog
+bool runawayTracking = false;
+uint32_t runawayStartMs = 0;
+float runawayStartTemp = 0;
+
+// Ready
+bool inBand = false;
+uint32_t inBandSinceMs = 0;
+bool ready = false;
+
+// Network
+bool wifiWasConnected = false;
+bool mdnsStarted = false;
+bool mqttAttempted = false;
+uint32_t mqttLastAttemptMs = 0;
+uint32_t mqttBackoffMs = MQTT_BACKOFF_MIN_MS;
+uint32_t lastStatusMs = 0;
+
+// Loop timing telemetry
+uint32_t loopMaxMs = 0;
+uint32_t loopMaxReportedMs = 0;
+
+char jsonBuf[1024];
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+bool inRange(float v, float lo, float hi) {
+  // False for NaN as well as out-of-range values
+  return v >= lo && v <= hi;
+}
+
+uint32_t crc32(const uint8_t *data, size_t len) {
+  uint32_t crc = 0xFFFFFFFF;
+  while (len--) {
+    crc ^= *data++;
+    for (int k = 0; k < 8; k++) {
+      crc = (crc >> 1) ^ (0xEDB88320 & (0 - (crc & 1)));
+    }
+  }
+  return ~crc;
+}
+
+uint32_t settingsCrc(const Settings &s) {
+  return crc32((const uint8_t *)&s, offsetof(Settings, crc));
+}
+
+bool settingsValid(const Settings &s) {
+  return inRange(s.setpoint, BREW_SETPOINT_MIN_F, BREW_SETPOINT_MAX_F) &&
+         inRange(s.kp, 0, KP_MAX) && inRange(s.ki, 0, KI_MAX) &&
+         inRange(s.kd, 0, KD_MAX) && inRange(s.beta, 0, 1) &&
+         s.boostEnabled <= 1 && inRange(s.boostSlope, 0.05f, 10.0f) &&
+         s.boostMs <= 60000;
+}
+
+Settings defaultSettings() {
+  Settings s;
+  memset(&s, 0, sizeof(s));
+  s.magic = SETTINGS_MAGIC;
+  s.version = SETTINGS_VERSION;
+  s.setpoint = 216.0f;
+  // Equivalent to what v1 actually ran: PID_v1 with Kp=4.5 Ki=0.125 Kd=0.2
+  // and SampleTime=50ms, but a measured ~170ms loop, so the effective Ki and
+  // Kd were ~0.037 and ~0.68.
+  s.kp = 4.5f;
+  s.ki = 0.037f;
+  s.kd = 0.68f;
+  s.beta = 0.0f;
+  s.boostEnabled = 1;
+  s.boostSlope = 0.5f;
+  s.boostMs = 10000;
+  return s;
+}
+
+void loadSettings() {
+  EEPROM.begin(EEPROM_SIZE);
+
+  Settings s;
+  EEPROM.get(0, s);
+  if (s.magic == SETTINGS_MAGIC && s.version == SETTINGS_VERSION &&
+      s.crc == settingsCrc(s) && settingsValid(s)) {
+    settings = s;
+    settingsSource = "eeprom";
+    Serial.println("Loaded settings from EEPROM");
+    return;
   }
 
-  // Check and print any faults
-  uint8_t fault = thermo.readFault();
-  if (fault) {
-    Serial.print("Fault 0x");
-    Serial.println(fault, HEX);
-    if (fault & MAX31865_FAULT_HIGHTHRESH) {
-      Serial.println("RTD High Threshold");
-    }
-    if (fault & MAX31865_FAULT_LOWTHRESH) {
-      Serial.println("RTD Low Threshold");
-    }
-    if (fault & MAX31865_FAULT_REFINLOW) {
-      Serial.println("REFIN- > 0.85 x Bias");
-    }
-    if (fault & MAX31865_FAULT_REFINHIGH) {
-      Serial.println("REFIN- < 0.85 x Bias - FORCE- open");
-    }
-    if (fault & MAX31865_FAULT_RTDINLOW) {
-      Serial.println("RTDIN- < 0.85 x Bias - FORCE- open");
-    }
-    if (fault & MAX31865_FAULT_OVUV) {
-      Serial.println("Under/Over voltage");
-    }
-    thermo.clearFault();
+  settings = defaultSettings();
+  settingsSource = "defaults";
 
-    temp = 9999;
-  }
-
-  return temp;
-}
-
-void enableAutoTune(double step, double noise, int lookback) {
-  tuning = true;
-
-  aTune.SetNoiseBand(noise);
-  aTune.SetOutputStep(step);
-  aTune.SetLookbackSec(lookback);
-  AutoTuneHelper(true);
-}
-
-void disableAutoTune() {
-  tuning = false;
-
-  // Cancel autotune
-  aTune.Cancel();
-  AutoTuneHelper(false);
-}
-
-void AutoTuneHelper(boolean start) {
-  if (start) {
-    ATuneModeRemember = myPID.GetMode();
+  // v1 stored four doubles: setpoint, Kp, Ki, Kd. Only migrate the setpoint.
+  // v1 never applied the stored gains, and they were produced by an autotune
+  // that overestimated them ~15x, so they are not safe to use.
+  double legacySetpoint = 0;
+  EEPROM.get(0, legacySetpoint);
+  if (legacySetpoint >= BREW_SETPOINT_MIN_F &&
+      legacySetpoint <= BREW_SETPOINT_MAX_F) {
+    settings.setpoint = (float)legacySetpoint;
+    settingsSource = "legacy";
+    Serial.println("Migrated setpoint from v1 EEPROM layout");
   } else {
-    myPID.SetMode(ATuneModeRemember);
+    Serial.println("No valid settings in EEPROM, using defaults");
   }
 }
 
-// Round down to 2 decimal places
-double round2(double value) { return (int)(value * 100 + 0.5) / 100.0; }
-
-char *genJSON() {
-  DynamicJsonDocument doc(256);
-  doc["Uptime"] = now / 1000;
-  doc["Setpoint"] = round2(currentPIDSetpoint);
-  doc["ActualTemp"] = round2(tempActual);
-  doc["Kp"] = round2(Kp);
-  doc["Ki"] = round2(Ki);
-  doc["Kd"] = round2(Kd);
-  doc["autotuning"] = tuning;
-
-  serializeJson(doc, jsonresult);
-  return jsonresult;
+void saveSettings() {
+  settings.magic = SETTINGS_MAGIC;
+  settings.version = SETTINGS_VERSION;
+  settings.crc = settingsCrc(settings);
+  EEPROM.put(0, settings);
+  EEPROM.commit();
+  settingsSource = "eeprom";
 }
 
-void handleJSON() { server.send(200, "application/json", String(genJSON())); }
+void applyTunings() {
+  pid.setTunings(settings.kp, settings.ki, settings.kd, settings.beta);
+}
+
+// ---------------------------------------------------------------------------
+// Sensor
+// ---------------------------------------------------------------------------
+// Callendar-Van Dusen for T >= 0 C (same maths as the Adafruit library)
+float rtdToFahrenheit(uint16_t rtd) {
+  const float A = 3.9083e-3f;
+  const float B = -5.775e-7f;
+  const float rt = (float)rtd / 32768.0f * RREF;
+  const float c =
+      (sqrtf(A * A - 4.0f * B + 4.0f * B * rt / RNOMINAL) - A) / (2.0f * B);
+  return c * 9.0f / 5.0f + 32.0f;
+}
+
+void printFault(uint8_t fault) {
+  Serial.print("Sensor fault 0x");
+  Serial.println(fault, HEX);
+  if (fault & MAX31865_FAULT_HIGHTHRESH) Serial.println("  RTD high threshold");
+  if (fault & MAX31865_FAULT_LOWTHRESH) Serial.println("  RTD low threshold");
+  if (fault & MAX31865_FAULT_REFINLOW) Serial.println("  REFIN- > 0.85 x bias");
+  if (fault & MAX31865_FAULT_REFINHIGH)
+    Serial.println("  REFIN- < 0.85 x bias, FORCE- open");
+  if (fault & MAX31865_FAULT_RTDINLOW)
+    Serial.println("  RTDIN- < 0.85 x bias, FORCE- open");
+  if (fault & MAX31865_FAULT_OVUV) Serial.println("  Under/over voltage");
+}
+
+// One conversion per call (~75 ms). Returns false on any fault.
+bool readSensor(float &tempF) {
+  const uint16_t rtd = thermo.readRTD();
+  const uint8_t fault = thermo.readFault();
+  if (fault) {
+    lastFaultCode = fault;
+    printFault(fault);
+    thermo.clearFault();
+    return false;
+  }
+
+  const float t = rtdToFahrenheit(rtd);
+  if (!inRange(t, SENSOR_MIN_F, SENSOR_MAX_F)) {
+    lastFaultCode = 0xFF;  // implausible reading
+    Serial.print("Implausible temperature: ");
+    Serial.println(t);
+    return false;
+  }
+
+  tempF = t;
+  return true;
+}
+
+void pushHistory(uint32_t ms, float t) {
+  histTemp[histHead] = t;
+  histMs[histHead] = ms;
+  histHead = (histHead + 1) % HIST_LEN;
+  if (histCount < HIST_LEN) histCount++;
+}
+
+// deg F per second over SLOPE_WINDOW_MS
+float computeSlope() {
+  const int back = SLOPE_WINDOW_MS / SAMPLE_MS;
+  if (histCount <= back) return 0;
+  const int newest = (histHead - 1 + HIST_LEN) % HIST_LEN;
+  const int older = (histHead - 1 - back + 2 * HIST_LEN) % HIST_LEN;
+  const uint32_t span = histMs[newest] - histMs[older];
+  if (span == 0) return 0;
+  return (histTemp[newest] - histTemp[older]) * 1000.0f / (float)span;
+}
+
+bool sensorFaulted() { return sensorFaultCount >= SENSOR_FAULTS_BEFORE_FLAG; }
+
+// ---------------------------------------------------------------------------
+// Heater output
+// ---------------------------------------------------------------------------
+void setHeater(bool on) {
+  if (on != heaterOn) {
+    digitalWrite(RELAY_PIN, on ? HIGH : LOW);
+    heaterOn = on;
+  }
+}
+
+void driveHeater(uint32_t nowMs) {
+  uint32_t elapsed = nowMs - windowStartMs;
+  if (elapsed >= PWM_WINDOW_MS) {
+    windowStartMs += (elapsed / PWM_WINDOW_MS) * PWM_WINDOW_MS;
+    elapsed = nowMs - windowStartMs;
+  }
+
+  uint32_t onMs = (uint32_t)(duty * PWM_WINDOW_MS / 100.0f);
+  if (onMs < PWM_MIN_ON_MS) onMs = 0;
+
+  bool on = elapsed < onMs;
+  if (!haveTemp || tempActual >= MAX_BOILER_TEMP_F || mode == MODE_FAULT) {
+    on = false;
+  }
+  setHeater(on);
+}
+
+// ---------------------------------------------------------------------------
+// Modes
+// ---------------------------------------------------------------------------
+float activeSetpoint() {
+  return mode == MODE_STEAM ? steamTarget : settings.setpoint;
+}
+
+const char *modeName() {
+  if (mode != MODE_FAULT && sensorFaulted()) return "sensor_fault";
+  switch (mode) {
+    case MODE_PID:
+      return "pid";
+    case MODE_BOOST:
+      return "brew_boost";
+    case MODE_STEAM:
+      return "steam";
+    case MODE_AUTOTUNE:
+      return "autotune";
+    case MODE_FAULT:
+      return "fault";
+  }
+  return "unknown";
+}
+
+const char *tuneStateName() {
+  switch (autotune.state()) {
+    case RelayAutotune::IDLE:
+      return "idle";
+    case RelayAutotune::RUNNING:
+      return "running";
+    case RelayAutotune::DONE:
+      return "done";
+    case RelayAutotune::FAILED:
+      return "failed";
+  }
+  return "unknown";
+}
+
+// Hand control back to the PID without a bump in output
+void resumePid(uint32_t nowMs, float output) {
+  pid.reset(settings.setpoint, tempActual, output);
+  lastPidMs = nowMs;
+  mode = MODE_PID;
+}
+
+void latchFault(const char *reason) {
+  if (mode == MODE_AUTOTUNE) autotune.cancel();
+  mode = MODE_FAULT;
+  faultReason = reason;
+  duty = 0;
+  setHeater(false);
+  Serial.print("FAULT: ");
+  Serial.println(reason);
+}
+
+void startSteam(float target, uint32_t durationMs) {
+  if (mode == MODE_AUTOTUNE) autotune.cancel();
+  steamTarget = target;
+  steamDurationMs = durationMs;
+  steamStartMs = millis();
+  steamHeating = true;
+  mode = MODE_STEAM;
+}
+
+void endSteam(uint32_t nowMs) {
+  if (mode == MODE_STEAM) resumePid(nowMs, 0);
+}
+
+float steamDuty(float t) {
+  const float rise = slopeFps > 0 ? slopeFps : 0;
+  if (t + rise * STEAM_ANTICIPATION_S >= steamTarget) {
+    steamHeating = false;
+  } else if (t <= steamTarget - STEAM_HYST_F) {
+    steamHeating = true;
+  }
+  return steamHeating ? 100.0f : 0.0f;
+}
+
+bool brewSenseActive() {
+  return BREW_SENSE_PIN >= 0 && digitalRead(BREW_SENSE_PIN) == LOW;
+}
+
+bool shouldBoost(uint32_t nowMs, float t) {
+  if (!settings.boostEnabled || settings.boostMs == 0) return false;
+  if (boostHasRun && nowMs - lastBoostEndMs < BOOST_LOCKOUT_MS) return false;
+  // Don't boost while cooling down from steam (flushing would look like a shot)
+  if (t > settings.setpoint + BOOST_BAND_ABOVE_F) return false;
+  if (brewSenseActive()) return true;
+  if (t < settings.setpoint - BOOST_BAND_BELOW_F) return false;
+  return slopeFps <= -settings.boostSlope;
+}
+
+void checkRunaway(uint32_t nowMs, float t) {
+  if (duty < RUNAWAY_DUTY) {
+    runawayTracking = false;
+    return;
+  }
+  if (!runawayTracking) {
+    runawayTracking = true;
+    runawayStartMs = nowMs;
+    runawayStartTemp = t;
+    return;
+  }
+  if (nowMs - runawayStartMs >= RUNAWAY_WINDOW_MS) {
+    if (t - runawayStartTemp < RUNAWAY_MIN_RISE_F) {
+      runawayTracking = false;
+      latchFault("heater on but temperature not rising (sensor detached?)");
+    } else {
+      runawayStartMs = nowMs;
+      runawayStartTemp = t;
+    }
+  }
+}
+
+void updateReady(uint32_t nowMs, float t) {
+  if (mode == MODE_PID && fabsf(t - settings.setpoint) <= READY_BAND_F) {
+    if (!inBand) {
+      inBand = true;
+      inBandSinceMs = nowMs;
+    }
+    ready = nowMs - inBandSinceMs >= READY_HOLD_MS;
+  } else {
+    inBand = false;
+    ready = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Control tick (every SAMPLE_MS)
+// ---------------------------------------------------------------------------
+void controlTick(uint32_t nowMs) {
+  // Timers that must run even if the sensor read fails
+  if (mode == MODE_STEAM && nowMs - steamStartMs >= steamDurationMs) {
+    endSteam(nowMs);
+  }
+
+  float t;
+  if (!readSensor(t)) {
+    if (sensorFaultCount < 255) sensorFaultCount++;
+    duty = 0;
+    setHeater(false);
+    if (sensorFaulted() && mode == MODE_AUTOTUNE) {
+      autotune.cancel();
+      mode = MODE_PID;
+    }
+    return;
+  }
+
+  const bool recovering = !haveTemp || sensorFaulted();
+  sensorFaultCount = 0;
+  tempActual = t;
+  haveTemp = true;
+  pushHistory(nowMs, t);
+  slopeFps = computeSlope();
+
+  if (recovering && (mode == MODE_PID || mode == MODE_BOOST)) {
+    resumePid(nowMs, 0);
+  }
+
+  switch (mode) {
+    case MODE_FAULT:
+      duty = 0;
+      break;
+
+    case MODE_STEAM:
+      duty = steamDuty(t);
+      break;
+
+    case MODE_AUTOTUNE:
+      duty = autotune.update(t, nowMs);
+      if (autotune.state() == RelayAutotune::DONE) {
+        Settings next = settings;
+        next.kp = autotune.kp();
+        next.ki = autotune.ki();
+        next.kd = autotune.kd();
+        if (settingsValid(next)) {
+          settings = next;
+          applyTunings();
+          Serial.printf("Autotune done: Ku=%.3f Pu=%.1fs Kp=%.3f Ki=%.4f Kd=%.3f\n",
+                        autotune.ku(), autotune.pu(), settings.kp, settings.ki,
+                        settings.kd);
+        } else {
+          Serial.println("Autotune result out of range, discarded");
+        }
+        resumePid(nowMs, duty);
+      } else if (autotune.state() != RelayAutotune::RUNNING) {
+        Serial.println("Autotune failed");
+        resumePid(nowMs, duty);
+      }
+      break;
+
+    case MODE_BOOST:
+      // End after boostMs, or once the boiler is back at setpoint and rising
+      if (nowMs - boostStartMs >= settings.boostMs ||
+          (t >= settings.setpoint && slopeFps > 0)) {
+        boostHasRun = true;
+        lastBoostEndMs = nowMs;
+        resumePid(nowMs, boostSavedOutput);
+        duty = boostSavedOutput;
+      } else {
+        duty = 100;
+      }
+      break;
+
+    case MODE_PID:
+      if (shouldBoost(nowMs, t)) {
+        boostSavedOutput = pid.output();
+        boostStartMs = nowMs;
+        mode = MODE_BOOST;
+        duty = 100;
+        Serial.println("Brew detected, boosting");
+        break;
+      }
+      {
+        const float dt = (nowMs - lastPidMs) / 1000.0f;
+        lastPidMs = nowMs;
+        if (dt > 5.0f) {
+          // Long gap (e.g. blocked on network): restart rather than integrate
+          pid.reset(settings.setpoint, t, pid.output());
+          duty = pid.output();
+        } else {
+          duty = pid.compute(settings.setpoint, t, dt);
+        }
+      }
+      break;
+  }
+
+  if (t >= MAX_BOILER_TEMP_F) duty = 0;
+
+  checkRunaway(nowMs, t);
+  updateReady(nowMs, t);
+}
+
+// ---------------------------------------------------------------------------
+// Status JSON
+// ---------------------------------------------------------------------------
+float r2(float v) { return roundf(v * 100.0f) / 100.0f; }
+
+const char *buildStatusJson() {
+#if ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  DynamicJsonDocument doc(1536);
+#endif
+  doc["Version"] = FIRMWARE_VERSION;
+  doc["Uptime"] = millis() / 1000;
+  doc["Mode"] = modeName();
+  doc["Setpoint"] = r2(activeSetpoint());
+  doc["BrewSetpoint"] = r2(settings.setpoint);
+  doc["ActualTemp"] = r2(tempActual);
+  doc["Slope"] = r2(slopeFps);
+  doc["Output"] = r2(duty);
+  doc["Heater"] = heaterOn;
+  doc["P"] = r2(pid.pTerm());
+  doc["I"] = r2(pid.iTerm());
+  doc["D"] = r2(pid.dTerm());
+  doc["Kp"] = settings.kp;
+  doc["Ki"] = settings.ki;
+  doc["Kd"] = settings.kd;
+  doc["Beta"] = settings.beta;
+  doc["BoostEnabled"] = settings.boostEnabled == 1;
+  doc["BoostSlope"] = settings.boostSlope;
+  doc["BoostMs"] = settings.boostMs;
+  doc["Ready"] = ready;
+  doc["SensorFault"] = sensorFaulted() ? lastFaultCode : 0;
+  doc["Fault"] = faultReason;
+  doc["autotuning"] = mode == MODE_AUTOTUNE;
+  doc["TuneState"] = tuneStateName();
+  if (autotune.state() == RelayAutotune::RUNNING) {
+    doc["TuneCycles"] = autotune.cyclesMeasured();
+  }
+  if (autotune.state() == RelayAutotune::DONE) {
+    doc["TuneKu"] = autotune.ku();
+    doc["TunePu"] = autotune.pu();
+  }
+  if (mode == MODE_STEAM) {
+    const uint32_t elapsed = millis() - steamStartMs;
+    doc["SteamRemaining"] =
+        elapsed < steamDurationMs ? (steamDurationMs - elapsed) / 1000 : 0;
+  }
+  doc["LoopMaxMs"] = loopMaxReportedMs;
+  doc["Rssi"] = WiFi.RSSI();
+  doc["Settings"] = settingsSource;
+
+  serializeJson(doc, jsonBuf, sizeof(jsonBuf));
+  return jsonBuf;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+// Returns 0 if the arg is absent, 1 if parsed into `out`, -1 if invalid (and
+// appends an explanation to `msg`).
+int parseArg(const char *name, float lo, float hi, float &out, String &msg) {
+  if (!server.hasArg(name)) return 0;
+  String v = server.arg(name);
+  v.trim();
+  char *end = nullptr;
+  const float f = strtof(v.c_str(), &end);
+  if (v.length() == 0 || *end != '\0' || !inRange(f, lo, hi)) {
+    msg += String(name) + ": '" + v + "' is invalid (allowed " + String(lo) +
+           " .. " + String(hi) + ")\n";
+    return -1;
+  }
+  out = f;
+  return 1;
+}
+
+void handleRoot() {
+  String s = "Gaggia PID " FIRMWARE_VERSION "\n\n";
+  s += "GET  /json\n";
+  s += "POST /set            setpoint kp ki kd beta boost boostslope boostms\n";
+  s += "POST /save\n";
+  s += "POST /steam          setpoint duration | cancel\n";
+  s += "POST /autotunestart  step noise\n";
+  s += "POST /autotunestop\n";
+  s += "POST /reset          clear a latched fault\n";
+  server.send(200, "text/plain", s);
+}
+
+void handleJSON() {
+  server.send(200, "application/json", buildStatusJson());
+}
 
 void handleSetvals() {
-  String message;
+  Settings next = settings;
+  String err;
+  int parsed = 0;
+  bool bad = false;
+  float f;
+  int r;
 
-  String setpoint_val = server.arg("setpoint");
+  if ((r = parseArg("setpoint", BREW_SETPOINT_MIN_F, BREW_SETPOINT_MAX_F, f,
+                    err)) > 0) {
+    next.setpoint = f;
+  }
+  bad |= r < 0;
+  parsed += r > 0;
 
-  if (setpoint_val != NULL) {
-    double setpoint_tmp = setpoint_val.toFloat();
-    if (setpoint_tmp <= 221.1 && setpoint_tmp > 0.1) {
-      tempDesired = setpoint_tmp;
-      message += "Setpoint: " + setpoint_val;
-      message += "\n";
-    } else {
-      message += "Setpoint: " + String(setpoint_val) + " is invalid\n";
-    }
+  if ((r = parseArg("kp", 0, KP_MAX, f, err)) > 0) next.kp = f;
+  bad |= r < 0;
+  parsed += r > 0;
+
+  if ((r = parseArg("ki", 0, KI_MAX, f, err)) > 0) next.ki = f;
+  bad |= r < 0;
+  parsed += r > 0;
+
+  if ((r = parseArg("kd", 0, KD_MAX, f, err)) > 0) next.kd = f;
+  bad |= r < 0;
+  parsed += r > 0;
+
+  if ((r = parseArg("beta", 0, 1, f, err)) > 0) next.beta = f;
+  bad |= r < 0;
+  parsed += r > 0;
+
+  if ((r = parseArg("boost", 0, 1, f, err)) > 0) {
+    next.boostEnabled = f >= 0.5f ? 1 : 0;
+  }
+  bad |= r < 0;
+  parsed += r > 0;
+
+  if ((r = parseArg("boostslope", 0.05f, 10.0f, f, err)) > 0) {
+    next.boostSlope = f;
+  }
+  bad |= r < 0;
+  parsed += r > 0;
+
+  if ((r = parseArg("boostms", 0, 60000, f, err)) > 0) {
+    next.boostMs = (uint32_t)f;
+  }
+  bad |= r < 0;
+  parsed += r > 0;
+
+  if (bad) {
+    server.send(400, "text/plain", err + "Nothing was changed.\n");
+    return;
+  }
+  if (parsed == 0) {
+    server.send(400, "text/plain", "No recognised parameters.\n");
+    return;
   }
 
-  String kp_val = server.arg("kp");
-  if (kp_val != NULL) {
-    Kp = kp_val.toFloat();
-    message += "Kp: " + kp_val;
-  }
+  settings = next;
+  applyTunings();
+  if (mode == MODE_PID) resumePid(millis(), pid.output());
 
-  String ki_val = server.arg("ki");
-  if (ki_val != NULL) {
-    Ki = ki_val.toFloat();
-    message += "Ki: " + ki_val;
-  }
-
-  String kd_val = server.arg("kd");
-  if (kd_val != NULL) {
-    Kd = kd_val.toFloat();
-    message += "Kd: " + kd_val;
-  }
-
-  server.send(200, "text/plain", message);
+  String msg = "Applied (POST /save to persist):\n";
+  msg += "setpoint=" + String(settings.setpoint, 2) + "\n";
+  msg += "kp=" + String(settings.kp, 4) + " ki=" + String(settings.ki, 4) +
+         " kd=" + String(settings.kd, 4) + " beta=" + String(settings.beta, 2) +
+         "\n";
+  msg += "boost=" + String(settings.boostEnabled) +
+         " boostslope=" + String(settings.boostSlope, 2) +
+         " boostms=" + String(settings.boostMs) + "\n";
+  server.send(200, "text/plain", msg);
 }
 
 void handleSave() {
-  writeConfigValuesToEEPROM();
-
-  server.send(200, "text/plain", "Wrote config to EEPROM.");
+  saveSettings();
+  server.send(200, "text/plain", "Wrote settings to EEPROM.\n");
 }
 
-// If setpoint is set, it will set temporary_steam_temp, which will persist for
-// the duration specified
+// setpoint + duration (s) starts a temporary steam cycle; cancel ends it
 void handleSteam() {
+  if (server.hasArg("cancel")) {
+    endSteam(millis());
+    server.send(200, "text/plain", "Steam cancelled.\n");
+    return;
+  }
+  if (mode == MODE_FAULT) {
+    server.send(409, "text/plain", "Latched fault, POST /reset first.\n");
+    return;
+  }
   if (!(server.hasArg("setpoint") && server.hasArg("duration"))) {
     server.send(400, "text/plain",
-                "Error: setpoint and duration are both required.");
+                "Error: setpoint and duration are both required.\n");
     return;
   }
 
-  String setpoint_val = server.arg("setpoint");
-  String duration_val = server.arg("duration");
-
-  float setpoint_tmp = setpoint_val.toFloat();
-  float duration_tmp = duration_val.toFloat();  // seconds
-
-  String message;
-  bool ok = true;
-
-  // bounds
-  if (!(setpoint_tmp > 0.1f && setpoint_tmp <= 305.0f)) {
-    message += "Invalid steam setpoint: " + setpoint_val + "\n";
-    ok = false;
-  }
-  // Max 20 min, min 0.1 s
-  if (!(duration_tmp > 0.1f && duration_tmp <= (60.0f * 20.0f))) {
-    message += "Invalid steam duration: " + duration_val + "\n";
-    ok = false;
-  }
-
-  if (!ok) {
-    server.send(400, "text/plain", message);
+  String err;
+  float target = 0, durationS = 0;
+  // Parse both so every problem is reported
+  const int rTarget = parseArg("setpoint", 1, STEAM_SETPOINT_MAX_F, target, err);
+  const int rDuration =
+      parseArg("duration", 0.1f, STEAM_DURATION_MAX_S, durationS, err);
+  if (rTarget <= 0 || rDuration <= 0) {
+    server.send(400, "text/plain", err);
     return;
   }
 
-  // Accept: convert to ms, arm new cycle
-  temporary_steam_temp = setpoint_tmp;
-  temporary_steam_duration = (unsigned long)(duration_tmp * 1000.0f);
-  temporary_steam_start_time = 0;  // force fresh start next loop()
-
-  message = "Steam setpoint: " + setpoint_val + "\n";
-  message += "Steam duration: " + duration_val + "s\n";
-  server.send(200, "text/plain", message);
+  startSteam(target, (uint32_t)(durationS * 1000.0f));
+  server.send(200, "text/plain",
+              "Steam setpoint: " + String(target, 1) +
+                  "\nSteam duration: " + String(durationS, 1) + "s\n");
 }
 
 void handleAutotuneStart() {
-  double step = 750;
-  String step_val = server.arg("step");
-  if (step_val != NULL) {
-    step = step_val.toFloat();
-  }
-
-  double noise = 1;
-  String noise_val = server.arg("noise");
-  if (noise_val != NULL) {
-    noise = noise_val.toFloat();
-  }
-
-  unsigned int lookback = 20;
-  String lookback_val = server.arg("lookback");
-  if (lookback_val != NULL) {
-    lookback = lookback_val.toInt();
-  }
-
-  String message = "Autotune started: noise(" + String(noise) + ") " + "step(" +
-                   String(step) + ") lookback(" + String(lookback) + ")";
-  enableAutoTune(step, noise, lookback);
-  server.send(200, "text/plain", message);
-}
-
-void handleAutotuneStop() {
-  disableAutoTune();
-  server.send(200, "text/plain", "Autotune stopped.");
-}
-
-void controlRelay() {
-  // Provide the PID loop with the current temperature
-  Input = tempActual;
-
-  // Safety to turn off if max temp is exceeded
-  if (Input >= maxBoilerTemp) {
-    digitalWrite(relayPin, LOW);
+  if (mode != MODE_PID || !haveTemp || sensorFaulted()) {
+    server.send(409, "text/plain",
+                "Autotune can only start from normal PID mode.\n");
     return;
   }
 
-  if (tuning) {
-    if (aTune.Runtime()) {
-      tuning = false;
+  String err;
+  float step = 25, noise = 0.5f;
+  const int rStep = parseArg("step", 5, 100, step, err);
+  const int rNoise = parseArg("noise", 0.1f, 10, noise, err);
+  if (rStep < 0 || rNoise < 0) {
+    server.send(400, "text/plain", err);
+    return;
+  }
 
-      // We're done, set the tuning parameters
-      Kp = aTune.GetKp();
-      Ki = aTune.GetKi();
-      Kd = aTune.GetKd();
-      myPID.SetTunings(Kp, Ki, Kd);
-      AutoTuneHelper(false);
+  autotune.start(settings.setpoint, pid.output(), step, noise, millis());
+  mode = MODE_AUTOTUNE;
+
+  server.send(200, "text/plain",
+              "Autotune started around " + String(settings.setpoint, 1) +
+                  "F: duty " + String(pid.output(), 1) + "% +/- " +
+                  String(step, 1) + ", hysteresis " + String(noise, 2) +
+                  "F.\nStart from steady state for best results. Gains are "
+                  "applied when done; POST /save to keep them.\n");
+}
+
+void handleAutotuneStop() {
+  if (mode == MODE_AUTOTUNE) {
+    autotune.cancel();
+    resumePid(millis(), duty);
+  }
+  server.send(200, "text/plain", "Autotune stopped.\n");
+}
+
+void handleReset() {
+  if (mode == MODE_FAULT) {
+    faultReason = "";
+    resumePid(millis(), 0);
+    server.send(200, "text/plain", "Fault cleared.\n");
+  } else {
+    server.send(200, "text/plain", "No latched fault.\n");
+  }
+}
+
+void handleNotFound() { server.send(404, "text/plain", "Not found\n"); }
+
+// ---------------------------------------------------------------------------
+// Network
+// ---------------------------------------------------------------------------
+bool mqttConfigured() {
+#ifdef MQTT_HOST
+  return strlen(MQTT_HOST) > 0;
+#else
+  return false;
+#endif
+}
+
+void serviceMqtt(uint32_t nowMs) {
+  if (!mqttConfigured()) return;
+
+  if (mqttClient.connected()) {
+    mqttClient.loop();
+    return;
+  }
+
+  if (mqttAttempted && nowMs - mqttLastAttemptMs < mqttBackoffMs) return;
+  mqttAttempted = true;
+  mqttLastAttemptMs = nowMs;
+
+#if defined(MQTT_USER) && defined(MQTT_PASSWORD)
+  const bool ok = mqttClient.connect(DEVICE_NAME, MQTT_USER, MQTT_PASSWORD);
+#else
+  const bool ok = mqttClient.connect(DEVICE_NAME);
+#endif
+
+  if (ok) {
+    Serial.println("MQTT connected");
+    mqttClient.publish(AVAIL_TOPIC, "online", true, 1);
+    mqttBackoffMs = MQTT_BACKOFF_MIN_MS;
+  } else {
+    Serial.printf("MQTT connect failed, retry in %lus\n",
+                  (unsigned long)(mqttBackoffMs / 1000));
+    mqttBackoffMs = mqttBackoffMs * 2 > MQTT_BACKOFF_MAX_MS
+                        ? MQTT_BACKOFF_MAX_MS
+                        : mqttBackoffMs * 2;
+  }
+}
+
+void serviceNetwork(uint32_t nowMs) {
+  const bool connected = WiFi.status() == WL_CONNECTED;
+
+  if (connected && !wifiWasConnected) {
+    Serial.print("WiFi connected, IP ");
+    Serial.println(WiFi.localIP());
+    if (!mdnsStarted) {
+      mdnsStarted = MDNS.begin(DEVICE_NAME);
+      if (mdnsStarted) MDNS.addService("http", "tcp", 80);
     }
-  } else {
-    myPID.Compute();
+    // Try MQTT straight away after (re)connecting
+    mqttAttempted = false;
+    mqttBackoffMs = MQTT_BACKOFF_MIN_MS;
+  } else if (!connected && wifiWasConnected) {
+    Serial.println("WiFi disconnected");
   }
+  wifiWasConnected = connected;
 
-  // Starts a new PWM cycle every WindowSize milliseconds
-  if (WindowSize < (now - windowStartTime)) {
-    windowStartTime += WindowSize;
-  }
-
-  // Calculate the number of milliseconds that have passed in the current PWM
-  // cycle. If that is less than the Output value, the relay is turned ON If
-  // that is greater than (or equal to) the Output value, the relay is turned
-  // OFF.
-  PWMOutput = Output * (WindowSize / 100.00);
-  if ((PWMOutput > 100) && (PWMOutput > (now - windowStartTime))) {
-    digitalWrite(relayPin, HIGH);
-  } else {
-    digitalWrite(relayPin, LOW);
-  }
+  if (!connected) return;
+  if (mdnsStarted) MDNS.update();
+  serviceMqtt(nowMs);
 }
 
-void writeConfigValuesToEEPROM() {
-  // Store config values to eeprom
-  EEPROM.begin(sizeof(double) * 4);
-
-  int EEaddress = 0;
-
-  EEPROM.put(EEaddress, tempDesired);
-  EEaddress += sizeof(tempDesired);
-  EEPROM.put(EEaddress, Kp);
-  EEaddress += sizeof(Kp);
-  EEPROM.put(EEaddress, Ki);
-  EEaddress += sizeof(Ki);
-  EEPROM.put(EEaddress, Kd);
-  EEPROM.commit();
-  EEPROM.end();
-}
-
-void messageReceived(String &topic, String &payload) {
-  Serial.println("incoming: " + topic + " - " + payload);
-}
-
+// ---------------------------------------------------------------------------
+// Setup / loop
+// ---------------------------------------------------------------------------
 void setup() {
+  // Heater off before anything else
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, LOW);
+  heaterOn = false;
+
   Serial.begin(115200);
-  Serial.println("Starting...");
+  Serial.println();
+  Serial.println("Gaggia PID " FIRMWARE_VERSION " starting");
 
-  // Set the Relay to output mode and ensure the relay is off
-  pinMode(relayPin, OUTPUT);
-  digitalWrite(relayPin, LOW);
-
-  // PID Window
-  windowStartTime = now;
-  // PID output 0 - 100
-  myPID.SetOutputLimits(0, 100);
-  // PID Samples every 50ms
-  myPID.SetSampleTime(50);
-  // Enable control loop
-  myPID.SetMode(AUTOMATIC);
-
-  // Set 1 for PID or 0 for PI controller autotuning parameters
-  aTune.SetControlType(1);
+  if (BREW_SENSE_PIN >= 0) pinMode(BREW_SENSE_PIN, INPUT_PULLUP);
 
   thermo.begin(MAX31865_3WIRE);
 
-  // Wifi client mode
-  String ssid = WIFI_SSID;
-  String password = WIFI_PASSWORD;
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
+  loadSettings();
+  pid.setOutputLimits(0, 100);
+  pid.setDerivativeFilter(D_FILTER_TAU_S);
+  applyTunings();
 
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
+  // Take a reading before the PID starts so the first step has no kick
+  float t;
+  if (readSensor(t)) {
+    tempActual = t;
+    haveTemp = true;
+    pushHistory(millis(), t);
   }
+  const uint32_t nowMs = millis();
+  resumePid(nowMs, 0);
+  lastSampleMs = nowMs;
+  windowStartMs = nowMs;
 
-  Serial.println("");
-  Serial.print("Connected to ");
-  Serial.println(ssid);
-  Serial.print("IP address: ");
-  Serial.println(WiFi.localIP());
+  // Network is started but never waited on: the boiler is controlled whether
+  // or not WiFi/MQTT are available.
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.hostname(DEVICE_NAME);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
+  server.on("/", handleRoot);
   server.on("/json", handleJSON);
   server.on("/set", HTTP_POST, handleSetvals);
-  server.on("/steam", HTTP_POST, handleSteam);
   server.on("/save", HTTP_POST, handleSave);
+  server.on("/steam", HTTP_POST, handleSteam);
   server.on("/autotunestart", HTTP_POST, handleAutotuneStart);
   server.on("/autotunestop", HTTP_POST, handleAutotuneStop);
-
-  // Start server
+  server.on("/reset", HTTP_POST, handleReset);
+  server.onNotFound(handleNotFound);
   server.begin();
-  Serial.println("HTTP server started");
 
-  // Initialize the target setpoint and PID parameters
-  EEPROM.begin(sizeof(double) * 4);
-  // Read configuration values from eeprom
-  int EEaddress = 0;
-  EEPROM.get(EEaddress, tempDesired);
-  EEaddress += sizeof(tempDesired);
-  EEPROM.get(EEaddress, Kp);
-  EEaddress += sizeof(Kp);
-  EEPROM.get(EEaddress, Ki);
-  EEaddress += sizeof(Ki);
-  EEPROM.get(EEaddress, Kd);
-  EEPROM.end();
-
-  // Set the PID setpoint to the desired temperature
-  currentPIDSetpoint = tempDesired;
-
-  // TODO SK: Validate the config values
-
-  if (useMQTT) {
-    // Start MQTT client
-    mqttClient.begin(MQTT_HOST, net);
-    mqttClient.onMessage(messageReceived);
-
-    Serial.println("Trying to connect to MQTT broker...");
-    unsigned long mqttConnectTimeStart = millis();
-    mqttClient.connect("espresso");
-    unsigned long mqttConnectElapsedTime = millis() - mqttConnectTimeStart;
-
-    if (mqttClient.connected()) {
-      Serial.println("Connected to MQTT broker after " +
-                     String(mqttConnectElapsedTime / 1000.0) +
-                     " seconds, enabling mqtt!");
-      mqttClient.subscribe(mqttStatusTopicName);
-    } else {
-      Serial.println("Did not connect to MQTT broker after " +
-                     String(mqttConnectElapsedTime / 1000.0) +
-                     " seconds, disabling mqtt!");
-      useMQTT = false;
-    }
+  if (mqttConfigured()) {
+    // Bound blocking connect/DNS time so the control loop isn't stalled long
+    net.setTimeout(1000);
+#ifdef MQTT_HOST
+    mqttClient.begin(MQTT_HOST, MQTT_PORT, net);
+#endif
+    mqttClient.setWill(AVAIL_TOPIC, "offline", true, 1);
+    mqttClient.setOptions(10, true, 1000);
   }
 
-  unsigned long bootTime = millis();
-  Serial.println("Booted after " + String(bootTime / 1000.0) + " seconds");
+  Serial.printf("Setpoint %.1fF, Kp=%.3f Ki=%.4f Kd=%.3f beta=%.2f (%s)\n",
+                settings.setpoint, settings.kp, settings.ki, settings.kd,
+                settings.beta, settingsSource);
 }
 
 void loop() {
-  now = millis();
-  tempActual = getTemp();
-  // Provide the PID loop with the current temperature
-  Input = tempActual;
+  const uint32_t loopStart = millis();
 
-  // Track whether a steam override is armed (nonzero duration & temp).
-  const bool steamActive = (temporary_steam_duration != 0 && temporary_steam_temp != 0);
-
-  // We received a temporary steam setpoint and duration so we need to apply it
-  if (steamActive) {
-    // On entering steam, take PID out of the loop (MANUAL) and record start
-    if (myPID.GetMode() != MANUAL) {
-      myPID.SetMode(MANUAL);
-    }
-
-    // Track current steam target for telemetry
-    currentPIDSetpoint = temporary_steam_temp;
-
-    if (temporary_steam_start_time == 0) {
-      // If this is the first time we set the temporary steam setpoint, record
-      // the start time
-      temporary_steam_start_time = now;
-    } else {
-      // If we already have a start time, check if we need to update it
-      if (now - temporary_steam_start_time >= temporary_steam_duration) {
-        // If the duration has passed, reset the temporary steam setpoint
-        temporary_steam_temp = 0;
-        temporary_steam_duration = 0;
-        temporary_steam_start_time = 0;
-        // Reset to the original desired temperature
-        currentPIDSetpoint = tempDesired;
-        // Restore PID control for brew.
-        myPID.SetMode(AUTOMATIC);
-      }
-    }
-  } else {
-    // If no temporary steam setpoint, use the original desired temperature
-    if (currentPIDSetpoint != tempDesired) {
-      // If the current PID setpoint is not the desired temperature, reset it
-      // This is to ensure that we don't keep the temporary steam setpoint if it
-      // was not set or if it has expired
-      currentPIDSetpoint = tempDesired;
-    }
+  if (loopStart - lastSampleMs >= SAMPLE_MS) {
+    lastSampleMs = loopStart;
+    controlTick(loopStart);
   }
 
-  if (currentPIDSetpoint > maxBoilerTemp - 1) {
-    currentPIDSetpoint = maxBoilerTemp - 1;
-  }
-
-  // --- Steam bang-bang control ---------------------------------------------
-  if (steamActive) {
-    // Safety first: hard cutoff
-    if (tempActual >= maxBoilerTemp) {
-      digitalWrite(relayPin, LOW);
-    } else if (tempActual <= (temporary_steam_temp - STEAM_BANG_HYST_F)) {
-      // Below lower band: heater ON
-      digitalWrite(relayPin, HIGH);
-    } else if (tempActual >= temporary_steam_temp) {
-      // At/above steam target: heater OFF
-      digitalWrite(relayPin, LOW);
-    }
-  } else {
-    // Ensure PID enabled during brew mode.
-    if (myPID.GetMode() != AUTOMATIC) {
-      myPID.SetMode(AUTOMATIC);
-    }
-
-    // Brew (PID) control
-    controlRelay();
-  }
-
+  driveHeater(millis());
   server.handleClient();
+  serviceNetwork(millis());
 
-  if (useMQTT) {
-    // Publish status via mqtt
-    mqttClient.loop();
-    if (now - previousMqttStatsMillis > mqttStatsInterval) {
-      mqttClient.publish(mqttStatusTopicName, genJSON());
-      previousMqttStatsMillis = now;
+  const uint32_t nowMs = millis();
+  if (nowMs - lastStatusMs >= STATUS_INTERVAL_MS) {
+    lastStatusMs = nowMs;
+    loopMaxReportedMs = loopMaxMs;
+    loopMaxMs = 0;
+    if (mqttClient.connected()) {
+      mqttClient.publish(STATUS_TOPIC, buildStatusJson());
     }
   }
 
-  delay(10);
+  const uint32_t loopMs = millis() - loopStart;
+  if (loopMs > loopMaxMs) loopMaxMs = loopMs;
+
+  delay(1);
 }

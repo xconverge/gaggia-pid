@@ -4,6 +4,8 @@
     - Uptime
     - Setpoint
     - ActualTemp
+    - Output
+    - Ready
   resource: http://xxx.xxx.xxx.xxx/json
   value_template: "{{ value_json.Mode }}"
   scan_interval: 1
@@ -20,3 +22,7 @@
       friendly_name: "tempdesired"
       value_template: '{{ states.sensor.espresso_stats.attributes["Setpoint"] }}'
       unit_of_measurement: 'degrees'
+    espresso_heater_output:
+      friendly_name: "heateroutput"
+      value_template: '{{ states.sensor.espresso_stats.attributes["Output"] }}'
+      unit_of_measurement: '%'
