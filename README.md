@@ -77,7 +77,7 @@ curl -X POST espresso.local/reset
 | `Slope` | Temperature rate of change, °F/s |
 | `Fault`, `SensorFault` | Latched fault reason; MAX31865 fault code (255 = implausible reading) |
 | `TuneState`, `TuneKu`, `TunePu` | Autotune state and measured ultimate gain/period |
-| `LoopMaxMs`, `Rssi`, `Settings`, `Version` | Diagnostics; `Settings` is `eeprom`, `legacy` or `defaults` |
+| `LoopMaxMs`, `Rssi`, `Settings`, `Version` | Diagnostics; `Settings` is `eeprom` or `defaults` |
 
 `espresso/availability` is `online`/`offline` (retained, with last will) so
 Home Assistant shows the sensors as unavailable when the machine is off.
@@ -113,23 +113,14 @@ bypasses the SSR entirely, so when it's used the controller just watches.
 is pulled high during reset. With an active-high SSR the heater can be on for
 the moment between reset and `setup()`.
 
-## Upgrading from v1
+## First boot
 
-v1 had two bugs that v2 fixes, so behaviour changes slightly:
-
-- v1 never applied stored or `/set` gains to the PID (only autotune did,
-  until the next reboot). It always ran the compiled-in 4.5 / 0.125 / 0.2.
-- v1 told the PID library the loop ran every 50 ms when it actually took
-  ~170 ms (two 75 ms RTD conversions per loop). Effective gains were
-  Kp 4.5, Ki ≈ 0.037, Kd ≈ 0.68. Those are the v2 defaults.
-
-On first boot v2 migrates only the setpoint from the v1 EEPROM layout. The v1
-stored gains are ignored: they came from an autotune whose step (750) was
-far beyond the 0–100 output range, which inflated them ~15x.
-
-v1's autotune used Ziegler-Nichols on a clamped output. v2 uses a relay test
-that accounts for the duty swing actually applied, and Tyreus-Luyben rules,
-which are better suited to a slow thermal plant.
+v2 uses a new EEPROM format (magic number, version, CRC). Anything else in
+EEPROM, including v1 data, is ignored and the defaults are used: setpoint
+216 °F, Kp 4.5, Ki 0.037, Kd 0.68, beta 0, brew boost on. Those gains match
+how v1 actually behaved (v1 never applied stored gains, and ran its PID with a
+~170 ms loop while configured for 50 ms). Nothing is written to EEPROM until
+`POST /save`.
 
 ## Tuning
 
@@ -141,7 +132,13 @@ pip install paho-mqtt matplotlib
 python plot.py --host <broker ip> --csv run.csv
 ```
 
-Suggested order: confirm v2 with the defaults behaves like v1, try `beta`
-around 0.1–0.2 for a faster final approach (in simulation 0.2 reached
-temperature ~2 min sooner without overshoot, 0.3 overshot ~2 °F and 0.5 ~8 °F),
-then consider autotune, then adjust `boostslope`/`boostms` against a few shots.
+Suggested order:
+
+1. Let the boiler settle at the brew setpoint (`Ready` true), then run
+   `/autotunestart`. It needs 4–5 oscillation cycles, typically 5–15 minutes,
+   with `Mode` back to `pid` and `TuneState` `done` when finished. Check the
+   new gains in `/json`, then `POST /save`.
+2. Optionally try `beta` around 0.1–0.2 for a faster final approach (in
+   simulation 0.2 reached temperature ~2 min sooner without overshoot, 0.3
+   overshot ~2 °F and 0.5 ~8 °F).
+3. Adjust `boostslope`/`boostms` against a few shots.

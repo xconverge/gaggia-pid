@@ -281,22 +281,10 @@ void loadSettings() {
     return;
   }
 
+  // Blank, corrupt or older-format EEPROM: start from defaults
   settings = defaultSettings();
   settingsSource = "defaults";
-
-  // v1 stored four doubles: setpoint, Kp, Ki, Kd. Only migrate the setpoint.
-  // v1 never applied the stored gains, and they were produced by an autotune
-  // that overestimated them ~15x, so they are not safe to use.
-  double legacySetpoint = 0;
-  EEPROM.get(0, legacySetpoint);
-  if (legacySetpoint >= BREW_SETPOINT_MIN_F &&
-      legacySetpoint <= BREW_SETPOINT_MAX_F) {
-    settings.setpoint = (float)legacySetpoint;
-    settingsSource = "legacy";
-    Serial.println("Migrated setpoint from v1 EEPROM layout");
-  } else {
-    Serial.println("No valid settings in EEPROM, using defaults");
-  }
+  Serial.println("No valid settings in EEPROM, using defaults");
 }
 
 void saveSettings() {
