@@ -60,6 +60,7 @@ curl -d "kp=4.5&ki=0.037&kd=0.68" -X POST espresso.local/set
 curl -d "beta=0.3" -X POST espresso.local/set           # 0 = P on measurement, 1 = P on error
 curl -d "boost=1&boostslope=0.5&boostms=10000" -X POST espresso.local/set
 curl -d "warmup=15" -X POST espresso.local/set          # minutes before Ready (0-60)
+curl -d "steamsetpoint=295&steamtime=300" -X POST espresso.local/set  # steam defaults
 ```
 
 Save current settings to EEPROM:
@@ -68,9 +69,12 @@ Save current settings to EEPROM:
 curl -X POST espresso.local/save
 ```
 
-Temporary steam temperature (duration in seconds, max 20 minutes), or cancel:
+Temporary steam temperature (duration in seconds, max 20 minutes), or cancel.
+Either argument can be left out to use the saved `steamsetpoint` /
+`steamtime` (default 295 °F for 300 s):
 
 ```
+curl -X POST espresso.local/steam
 curl -d "setpoint=295&duration=120" -X POST espresso.local/steam
 curl -d "cancel=1" -X POST espresso.local/steam
 ```
@@ -101,6 +105,7 @@ curl -X POST espresso.local/reset
 | `Mode` | `pid`, `brew_boost`, `steam`, `autotune`, `fault`, `sensor_fault` |
 | `Ready` | Within 2 °F of the brew setpoint for 60 s, and warm-up done |
 | `WarmupRemaining`, `WarmupMin` | Seconds of warm-up left; warm-up setting in minutes |
+| `SteamSetpoint`, `SteamTime` | Saved steam target and duration (s) |
 | `Shots`, `LastShotDrop`, `LastShotRecoverS`, `LastShotOvershoot` | Shots since power-on and the last shot's summary |
 | `Slope` | Temperature rate of change, °F/s |
 | `Fault`, `SensorFault` | Latched fault reason; MAX31865 fault code (255 = implausible reading) |
@@ -108,7 +113,7 @@ curl -X POST espresso.local/reset
 | `LoopMaxMs`, `Rssi`, `Settings`, `Version` | Diagnostics; `Settings` is `eeprom` or `defaults` |
 
 `espresso/availability` is `online`/`offline` (retained, with last will) so
-Home Assistant shows the sensors as unavailable when the machine is off.
+Home Assistant shows the entities as unavailable when the machine is off.
 
 `espresso/shot` gets one message per shot, sent once the boiler has recovered
 and been watched for overshoot for 90 s (or after 5 minutes if it never
@@ -122,6 +127,30 @@ recovers):
 `RecoverS` is the time from detection until the boiler is back within 1 °F of
 the setpoint (-1 if it never was). Shots aren't counted across power cycles;
 use a Home Assistant counter on this topic for backflush/descale reminders.
+
+## Home Assistant
+
+The controller announces itself through MQTT discovery each time it connects
+to the broker, so with the MQTT integration set up there is no YAML to add:
+an **Espresso** device appears with these entities.
+
+| Entity | |
+| --- | --- |
+| `sensor.espresso_boiler_temperature` | Boiler temperature |
+| `sensor.espresso_setpoint` | Active setpoint (steam target while steaming) |
+| `sensor.espresso_heater_output` | Heater duty, % |
+| `sensor.espresso_mode` | `pid`, `brew_boost`, `steam`, ... |
+| `binary_sensor.espresso_ready` | Ready to brew |
+| `sensor.espresso_shots`, `sensor.espresso_last_shot_drop` | Shots since power-on; last shot's drop, with the full shot event as attributes |
+| `number.espresso_brew_setpoint` | Brew setpoint control. Saved to EEPROM straight away, unlike `/set` (this also saves any unsaved `/set` changes) |
+| `switch.espresso_steam` | On starts a steam cycle with the saved `steamsetpoint`/`steamtime`, off cancels it; shows on while steaming |
+| `sensor.espresso_uptime`, `sensor.espresso_wifi_signal`, `sensor.espresso_fault` | Diagnostics |
+
+The controls use the `espresso/set/setpoint` (°F) and `espresso/set/steam`
+(`ON`/`OFF`) topics, which anything else can publish to as well. Don't
+publish them retained: a retained `ON` would start steam on every reconnect.
+
+`homeassistant/card.yaml` is a dashboard card for these entities.
 
 ## Behaviour
 
@@ -146,7 +175,7 @@ head does. `Ready` stays false until `warmup` minutes (default 15) after
 power-on, unless the boiler was already within 30 °F of the setpoint at
 power-on (the machine was on recently).
 
-**Steam.** `/steam` runs bang-bang control with 5 °F hysteresis and turns the
+**Steam.** `/steam` and the Home Assistant switch run bang-bang control with 5 °F hysteresis and turns the
 heater off early based on the rise rate. The machine's physical steam switch
 bypasses the SSR entirely, so when it's used the controller just watches.
 
@@ -169,10 +198,15 @@ the moment between reset and `setup()`.
 
 v2 uses a new EEPROM format (magic number, version, CRC). Anything else in
 EEPROM, including v1 data, is ignored and the defaults are used: setpoint
-216 °F, Kp 4.5, Ki 0.037, Kd 0.68, beta 0, brew boost on, warm-up 15 min. Those gains match
-how v1 actually behaved (v1 never applied stored gains, and ran its PID with a
-~170 ms loop while configured for 50 ms). Nothing is written to EEPROM until
-`POST /save`.
+216 °F, Kp 4.5, Ki 0.037, Kd 0.68, beta 0, brew boost on, warm-up 15 min,
+steam 295 °F for 300 s. Those gains match how v1 actually behaved (v1 never
+applied stored gains, and ran its PID with a ~170 ms loop while configured for
+50 ms). Nothing is written to EEPROM until `POST /save` or a setpoint change
+from Home Assistant.
+
+If you used the v1 Home Assistant YAML (`espresso_sensor_mqtt.yaml` /
+`espresso_sensor_rest.yaml`), remove those sensors from `configuration.yaml`;
+the discovered entities replace them, under new entity ids.
 
 ## Tuning
 

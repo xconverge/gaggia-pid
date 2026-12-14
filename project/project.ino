@@ -65,6 +65,7 @@ const float BREW_SETPOINT_MIN_F = 1.0f;
 const float BREW_SETPOINT_MAX_F = 221.1f;
 const float STEAM_SETPOINT_MAX_F = 305.0f;
 const float STEAM_DURATION_MAX_S = 20.0f * 60.0f;
+const uint32_t STEAM_DEFAULT_S = 300;
 
 // Readings outside this range are treated as sensor faults
 const float SENSOR_MIN_F = 32.0f;
@@ -130,8 +131,22 @@ const char *DEVICE_NAME = "espresso";
 const char *STATUS_TOPIC = "espresso/status";
 const char *AVAIL_TOPIC = "espresso/availability";
 const char *SHOT_TOPIC = "espresso/shot";
+// Commands (sent by the Home Assistant controls). Don't publish them retained:
+// a retained "ON" would start steam on every reconnect.
+const char *COMMAND_TOPICS = "espresso/set/+";
+const char *SETPOINT_COMMAND_TOPIC = "espresso/set/setpoint";
+const char *STEAM_COMMAND_TOPIC = "espresso/set/steam";
+const char *DISCOVERY_PREFIX = "homeassistant";
+// Lower end of the Home Assistant setpoint control (HTTP accepts lower)
+const float HA_SETPOINT_MIN_F = 180.0f;
 const uint32_t MQTT_BACKOFF_MIN_MS = 2000;
 const uint32_t MQTT_BACKOFF_MAX_MS = 60000;
+
+#if ARDUINOJSON_VERSION_MAJOR >= 7
+#define JSON_DOC(name, size6) JsonDocument name
+#else
+#define JSON_DOC(name, size6) DynamicJsonDocument name(size6)
+#endif
 
 // ---------------------------------------------------------------------------
 // Persistent settings
@@ -150,11 +165,13 @@ struct Settings {
   float boostSlope;    // deg F/s drop that counts as a shot starting
   uint32_t boostMs;    // max boost duration
   uint32_t warmupMin;  // minutes after power-on before Ready can be true
+  float steamSetpoint;    // used by /steam and the Home Assistant switch
+  uint32_t steamSeconds;  // when no duration is given
   uint32_t crc;
 };
 
 const uint32_t SETTINGS_MAGIC = 0x47504944;  // "GPID"
-const uint32_t SETTINGS_VERSION = 2;
+const uint32_t SETTINGS_VERSION = 3;
 const size_t EEPROM_SIZE = 128;
 static_assert(sizeof(Settings) <= EEPROM_SIZE, "Settings too large");
 
@@ -285,7 +302,9 @@ bool settingsValid(const Settings &s) {
          inRange(s.kp, 0, KP_MAX) && inRange(s.ki, 0, KI_MAX) &&
          inRange(s.kd, 0, KD_MAX) && inRange(s.beta, 0, 1) &&
          s.boostEnabled <= 1 && inRange(s.boostSlope, 0.05f, 10.0f) &&
-         s.boostMs <= 60000 && s.warmupMin <= 60;
+         s.boostMs <= 60000 && s.warmupMin <= 60 &&
+         inRange(s.steamSetpoint, 1, STEAM_SETPOINT_MAX_F) &&
+         s.steamSeconds >= 1 && s.steamSeconds <= STEAM_DURATION_MAX_S;
 }
 
 Settings defaultSettings() {
@@ -305,6 +324,8 @@ Settings defaultSettings() {
   s.boostSlope = 0.5f;
   s.boostMs = 10000;
   s.warmupMin = 15;
+  s.steamSetpoint = 295.0f;
+  s.steamSeconds = STEAM_DEFAULT_S;
   return s;
 }
 
@@ -338,6 +359,16 @@ void saveSettings() {
 
 void applyTunings() {
   pid.setTunings(settings.kp, settings.ki, settings.kd, settings.beta);
+}
+
+// Strict number parse: the whole string must be a number within lo..hi
+bool parseFloat(String v, float lo, float hi, float &out) {
+  v.trim();
+  char *end = nullptr;
+  const float f = strtof(v.c_str(), &end);
+  if (v.length() == 0 || *end != '\0' || !inRange(f, lo, hi)) return false;
+  out = f;
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -481,6 +512,13 @@ void resumePid(uint32_t nowMs, float output) {
   mode = MODE_PID;
 }
 
+// Make `next` the live settings (not persisted)
+void applySettings(const Settings &next) {
+  settings = next;
+  applyTunings();
+  if (mode == MODE_PID) resumePid(millis(), pid.output());
+}
+
 void latchFault(const char *reason) {
   if (mode == MODE_AUTOTUNE) autotune.cancel();
   mode = MODE_FAULT;
@@ -557,11 +595,7 @@ void publishShot() {
                 lastShotOvershoot);
   if (!mqttClient.connected()) return;
 
-#if ARDUINOJSON_VERSION_MAJOR >= 7
-  JsonDocument doc;
-#else
-  DynamicJsonDocument doc(512);
-#endif
+  JSON_DOC(doc, 512);
   doc["Shot"] = shotCount;
   doc["Uptime"] = shotStartMs / 1000;
   doc["Setpoint"] = r2(settings.setpoint);
@@ -783,11 +817,7 @@ void controlTick(uint32_t nowMs) {
 // Status JSON
 // ---------------------------------------------------------------------------
 const char *buildStatusJson() {
-#if ARDUINOJSON_VERSION_MAJOR >= 7
-  JsonDocument doc;
-#else
-  DynamicJsonDocument doc(1536);
-#endif
+  JSON_DOC(doc, 1536);
   doc["Version"] = FIRMWARE_VERSION;
   doc["Uptime"] = millis() / 1000;
   doc["Mode"] = modeName();
@@ -810,6 +840,8 @@ const char *buildStatusJson() {
   doc["Ready"] = ready;
   doc["WarmupRemaining"] = warmupRemainingS();
   doc["WarmupMin"] = settings.warmupMin;
+  doc["SteamSetpoint"] = r2(settings.steamSetpoint);
+  doc["SteamTime"] = settings.steamSeconds;
   doc["Shots"] = shotCount;
   if (shotCount > 0) {
     doc["LastShotDrop"] = r2(lastShotDrop);
@@ -847,16 +879,12 @@ const char *buildStatusJson() {
 // appends an explanation to `msg`).
 int parseArg(const char *name, float lo, float hi, float &out, String &msg) {
   if (!server.hasArg(name)) return 0;
-  String v = server.arg(name);
-  v.trim();
-  char *end = nullptr;
-  const float f = strtof(v.c_str(), &end);
-  if (v.length() == 0 || *end != '\0' || !inRange(f, lo, hi)) {
+  const String v = server.arg(name);
+  if (!parseFloat(v, lo, hi, out)) {
     msg += String(name) + ": '" + v + "' is invalid (allowed " + String(lo) +
            " .. " + String(hi) + ")\n";
     return -1;
   }
-  out = f;
   return 1;
 }
 
@@ -864,9 +892,9 @@ void handleRoot() {
   String s = "Gaggia PID " FIRMWARE_VERSION "\n\n";
   s += "GET  /json\n";
   s += "POST /set            setpoint kp ki kd beta boost boostslope boostms "
-       "warmup\n";
+       "warmup steamsetpoint steamtime\n";
   s += "POST /save\n";
-  s += "POST /steam          setpoint duration | cancel\n";
+  s += "POST /steam          [setpoint] [duration] | cancel\n";
   s += "POST /autotunestart  step noise\n";
   s += "POST /autotunestop\n";
   s += "POST /reset          clear a latched fault\n";
@@ -935,6 +963,18 @@ void handleSetvals() {
   bad |= r < 0;
   parsed += r > 0;
 
+  if ((r = parseArg("steamsetpoint", 1, STEAM_SETPOINT_MAX_F, f, err)) > 0) {
+    next.steamSetpoint = f;
+  }
+  bad |= r < 0;
+  parsed += r > 0;
+
+  if ((r = parseArg("steamtime", 1, STEAM_DURATION_MAX_S, f, err)) > 0) {
+    next.steamSeconds = (uint32_t)f;
+  }
+  bad |= r < 0;
+  parsed += r > 0;
+
   if (bad) {
     server.send(400, "text/plain", err + "Nothing was changed.\n");
     return;
@@ -944,9 +984,7 @@ void handleSetvals() {
     return;
   }
 
-  settings = next;
-  applyTunings();
-  if (mode == MODE_PID) resumePid(millis(), pid.output());
+  applySettings(next);
 
   String msg = "Applied (POST /save to persist):\n";
   msg += "setpoint=" + String(settings.setpoint, 2) + "\n";
@@ -957,6 +995,8 @@ void handleSetvals() {
          " boostslope=" + String(settings.boostSlope, 2) +
          " boostms=" + String(settings.boostMs) +
          " warmup=" + String(settings.warmupMin) + "\n";
+  msg += "steamsetpoint=" + String(settings.steamSetpoint, 1) +
+         " steamtime=" + String(settings.steamSeconds) + "\n";
   server.send(200, "text/plain", msg);
 }
 
@@ -965,7 +1005,8 @@ void handleSave() {
   server.send(200, "text/plain", "Wrote settings to EEPROM.\n");
 }
 
-// setpoint + duration (s) starts a temporary steam cycle; cancel ends it
+// Starts a temporary steam cycle (setpoint and duration in s default to the
+// saved steam settings); cancel ends it
 void handleSteam() {
   if (server.hasArg("cancel")) {
     endSteam(millis());
@@ -976,19 +1017,14 @@ void handleSteam() {
     server.send(409, "text/plain", "Latched fault, POST /reset first.\n");
     return;
   }
-  if (!(server.hasArg("setpoint") && server.hasArg("duration"))) {
-    server.send(400, "text/plain",
-                "Error: setpoint and duration are both required.\n");
-    return;
-  }
-
   String err;
-  float target = 0, durationS = 0;
+  float target = settings.steamSetpoint;
+  float durationS = settings.steamSeconds;
   // Parse both so every problem is reported
   const int rTarget = parseArg("setpoint", 1, STEAM_SETPOINT_MAX_F, target, err);
   const int rDuration =
       parseArg("duration", 0.1f, STEAM_DURATION_MAX_S, durationS, err);
-  if (rTarget <= 0 || rDuration <= 0) {
+  if (rTarget < 0 || rDuration < 0) {
     server.send(400, "text/plain", err);
     return;
   }
@@ -1047,6 +1083,155 @@ void handleReset() {
 void handleNotFound() { server.send(404, "text/plain", "Not found\n"); }
 
 // ---------------------------------------------------------------------------
+// Home Assistant MQTT discovery and commands
+// ---------------------------------------------------------------------------
+const char *UNIT_F = "\u00b0F";
+
+// Read-only entities, all taken from the status topic except where noted
+struct HaEntity {
+  const char *component;      // "sensor" or "binary_sensor"
+  const char *id;             // object id, unique within this device
+  const char *name;           // entity id becomes <component>.espresso_<name>
+  const char *valueTemplate;
+  const char *deviceClass;    // optional
+  const char *unit;           // optional
+  const char *stateClass;     // optional
+  const char *icon;           // optional
+  int precision;              // suggested display precision, -1 for none
+  bool diagnostic;
+  bool fromShot;  // state from espresso/shot, with its fields as attributes
+};
+
+const HaEntity HA_ENTITIES[] = {
+    {"sensor", "temperature", "Boiler temperature",
+     "{{ value_json.ActualTemp }}", "temperature", UNIT_F, "measurement",
+     nullptr, 1, false, false},
+    // Active setpoint: the steam target while steaming
+    {"sensor", "setpoint", "Setpoint", "{{ value_json.Setpoint }}",
+     "temperature", UNIT_F, nullptr, nullptr, 1, false, false},
+    {"sensor", "heater_output", "Heater output", "{{ value_json.Output }}",
+     nullptr, "%", "measurement", "mdi:fire", 0, false, false},
+    {"sensor", "mode", "Mode", "{{ value_json.Mode }}", nullptr, nullptr,
+     nullptr, "mdi:state-machine", -1, false, false},
+    {"binary_sensor", "ready", "Ready",
+     "{{ 'ON' if value_json.Ready else 'OFF' }}", nullptr, nullptr, nullptr,
+     "mdi:coffee", -1, false, false},
+    {"sensor", "shots", "Shots", "{{ value_json.Shots }}", nullptr, nullptr,
+     "total_increasing", "mdi:coffee-outline", 0, false, false},
+    {"sensor", "last_shot_drop", "Last shot drop", "{{ value_json.Drop }}",
+     nullptr, UNIT_F, nullptr, "mdi:thermometer-minus", 1, false, true},
+    {"sensor", "uptime", "Uptime", "{{ (value_json.Uptime / 60) | round(0) }}",
+     "duration", "min", nullptr, nullptr, 0, true, false},
+    {"sensor", "wifi_signal", "WiFi signal", "{{ value_json.Rssi }}",
+     "signal_strength", "dBm", "measurement", nullptr, 0, true, false},
+    {"sensor", "fault", "Fault",
+     "{{ value_json.Fault if value_json.Fault else 'none' }}", nullptr, nullptr,
+     nullptr, "mdi:alert-circle", -1, true, false},
+};
+
+// Fields shared by every entity, including the device they belong to
+void haCommon(JsonDocument &doc, const char *id, const char *name,
+              const char *stateTopic, const char *valueTemplate) {
+  char uniqueId[48];
+  snprintf(uniqueId, sizeof(uniqueId), "%s_%s", DEVICE_NAME, id);
+  doc["name"] = name;
+  doc["unique_id"] = uniqueId;
+  doc["state_topic"] = stateTopic;
+  doc["value_template"] = valueTemplate;
+  doc["availability_topic"] = AVAIL_TOPIC;
+  doc["device"]["identifiers"][0] = DEVICE_NAME;
+  doc["device"]["name"] = "Espresso";
+  doc["device"]["model"] = "Gaggia Classic PID";
+  doc["device"]["sw_version"] = FIRMWARE_VERSION;
+  doc["device"]["configuration_url"] =
+      String("http://") + WiFi.localIP().toString() + "/";
+}
+
+void haPublish(JsonDocument &doc, const char *component, const char *id) {
+  char topic[96];
+  snprintf(topic, sizeof(topic), "%s/%s/%s/%s/config", DISCOVERY_PREFIX,
+           component, DEVICE_NAME, id);
+  // jsonBuf is free here: status is built and published later in loop()
+  if (measureJson(doc) >= sizeof(jsonBuf)) {
+    Serial.printf("Discovery config for %s too large\n", id);
+    return;
+  }
+  serializeJson(doc, jsonBuf, sizeof(jsonBuf));
+  // Retained, so Home Assistant finds the entities after it restarts
+  mqttClient.publish(topic, jsonBuf, true, 1);
+}
+
+void publishDiscovery() {
+  for (const HaEntity &e : HA_ENTITIES) {
+    JSON_DOC(doc, 1024);
+    haCommon(doc, e.id, e.name, e.fromShot ? SHOT_TOPIC : STATUS_TOPIC,
+             e.valueTemplate);
+    if (e.fromShot) doc["json_attributes_topic"] = SHOT_TOPIC;
+    if (e.deviceClass) doc["device_class"] = e.deviceClass;
+    if (e.unit) doc["unit_of_measurement"] = e.unit;
+    if (e.stateClass) doc["state_class"] = e.stateClass;
+    if (e.icon) doc["icon"] = e.icon;
+    if (e.precision >= 0) doc["suggested_display_precision"] = e.precision;
+    if (e.diagnostic) doc["entity_category"] = "diagnostic";
+    haPublish(doc, e.component, e.id);
+  }
+
+  {
+    JSON_DOC(doc, 1024);
+    haCommon(doc, "brew_setpoint", "Brew setpoint", STATUS_TOPIC,
+             "{{ value_json.BrewSetpoint }}");
+    doc["command_topic"] = SETPOINT_COMMAND_TOPIC;
+    doc["min"] = HA_SETPOINT_MIN_F;
+    doc["max"] = BREW_SETPOINT_MAX_F;
+    doc["step"] = 0.5f;
+    doc["mode"] = "box";
+    doc["device_class"] = "temperature";
+    doc["unit_of_measurement"] = UNIT_F;
+    haPublish(doc, "number", "brew_setpoint");
+  }
+
+  {
+    // On starts a steam cycle with the saved steam settings, off cancels it
+    JSON_DOC(doc, 1024);
+    haCommon(doc, "steam", "Steam", STATUS_TOPIC,
+             "{{ 'ON' if value_json.Mode == 'steam' else 'OFF' }}");
+    doc["command_topic"] = STEAM_COMMAND_TOPIC;
+    doc["icon"] = "mdi:kettle-steam";
+    haPublish(doc, "switch", "steam");
+  }
+}
+
+void onMqttMessage(String &topic, String &payload) {
+  payload.trim();
+  if (topic == SETPOINT_COMMAND_TOPIC) {
+    float f;
+    if (!parseFloat(payload, BREW_SETPOINT_MIN_F, BREW_SETPOINT_MAX_F, f)) {
+      Serial.println("Ignoring invalid setpoint from MQTT");
+      return;
+    }
+    if (f == settings.setpoint) return;
+    Settings next = settings;
+    next.setpoint = f;
+    applySettings(next);
+    // Saved straight away (unlike /set): a Home Assistant control is expected
+    // to survive the machine being switched off. This also saves any other
+    // unsaved /set changes.
+    saveSettings();
+    Serial.printf("Setpoint %.1fF from MQTT (saved)\n", f);
+  } else if (topic == STEAM_COMMAND_TOPIC) {
+    if (payload == "ON") {
+      if (mode == MODE_FAULT) {
+        Serial.println("Steam refused: latched fault");
+        return;
+      }
+      startSteam(settings.steamSetpoint, settings.steamSeconds * 1000UL);
+    } else if (payload == "OFF") {
+      endSteam(millis());
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Network
 // ---------------------------------------------------------------------------
 bool mqttConfigured() {
@@ -1078,6 +1263,9 @@ void serviceMqtt(uint32_t nowMs) {
   if (ok) {
     Serial.println("MQTT connected");
     mqttClient.publish(AVAIL_TOPIC, "online", true, 1);
+    // Clean session: subscriptions don't survive a reconnect
+    mqttClient.subscribe(COMMAND_TOPICS);
+    publishDiscovery();
     mqttBackoffMs = MQTT_BACKOFF_MIN_MS;
   } else {
     Serial.printf("MQTT connect failed, retry in %lus\n",
@@ -1197,6 +1385,7 @@ void setup() {
     mqttClient.begin(MQTT_HOST, MQTT_PORT, net);
 #endif
     mqttClient.setWill(AVAIL_TOPIC, "offline", true, 1);
+    mqttClient.onMessage(onMqttMessage);
     mqttClient.setOptions(10, true, 1000);
   }
 

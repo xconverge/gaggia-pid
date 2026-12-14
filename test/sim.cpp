@@ -8,6 +8,8 @@
 // The plant model is rough (fitted to one real heat-up curve). Use it to
 // catch logic regressions, not to pick final tuning values.
 
+#include <algorithm>
+
 #include "Arduino.h"
 uint32_t g_millis = 0;
 int g_relay = 0;
@@ -24,6 +26,7 @@ WiFiStub WiFi;
 MDNSStub MDNS;
 #include "MQTT.h"
 std::vector<std::pair<std::string, std::string>> g_published;
+std::vector<std::string> g_retained;
 
 #include "project.ino"
 
@@ -373,6 +376,103 @@ void scenarioOta() {
         "heater forced off before the upload body is read");
 }
 
+// Keys read by `value_json.<Key>` in a Home Assistant value template
+std::vector<std::string> templateKeys(const std::string &config) {
+  std::vector<std::string> keys;
+  const std::string tag = "value_json.";
+  for (size_t i = config.find(tag); i != std::string::npos;
+       i = config.find(tag, i + 1)) {
+    size_t j = i + tag.size();
+    while (j < config.size() && isalnum((unsigned char)config[j])) j++;
+    keys.push_back(config.substr(i + tag.size(), j - i - tag.size()));
+  }
+  return keys;
+}
+
+void scenarioHomeAssistant() {
+  setup();
+  runFor(3);
+  auto configs = [] {
+    std::vector<std::pair<std::string, std::string>> out;
+    for (auto &p : g_published)
+      if (p.first.rfind("homeassistant/", 0) == 0) out.push_back(p);
+    return out;
+  };
+  const auto first = configs();
+  CHECK(first.size() == 12, "%zu discovery configs published", first.size());
+  CHECK(std::count(g_retained.begin(), g_retained.end(),
+                   "homeassistant/sensor/espresso/temperature/config") == 1,
+        "configs are retained");
+  CHECK(mqttClient.subscriptions.size() == 1 &&
+            mqttClient.subscriptions[0] == "espresso/set/+",
+        "subscribed to command topics");
+
+  // Every field a template reads must exist in what is published
+  publishShot();
+  const std::string status = published(STATUS_TOPIC).back();
+  const std::string shot = published(SHOT_TOPIC).back();
+  bool keysOk = true, shapeOk = true;
+  size_t largest = 0;
+  for (auto &c : first) {
+    const std::string &cfg = c.second;
+    largest = std::max(largest, cfg.size());
+    const bool fromShot = cfg.find("\"state_topic\":\"espresso/shot\"") !=
+                          std::string::npos;
+    for (auto &k : templateKeys(cfg)) {
+      if ((fromShot ? shot : status).find("\"" + k + "\":") ==
+          std::string::npos) {
+        printf("        %s: no %s field\n", c.first.c_str(), k.c_str());
+        keysOk = false;
+      }
+    }
+    shapeOk &= cfg.find("\"unique_id\":\"espresso_") != std::string::npos &&
+               cfg.find("\"availability_topic\"") != std::string::npos &&
+               cfg.find("\"identifiers\":[\"espresso\"]") != std::string::npos;
+  }
+  CHECK(keysOk, "template fields exist in the status/shot JSON");
+  CHECK(shapeOk, "configs have unique_id, availability and device");
+  CHECK(largest < 800, "largest config %zu bytes", largest);
+
+  // Setpoint control
+  mqttClient.deliver("espresso/set/setpoint", "abc");
+  mqttClient.deliver("espresso/set/setpoint", "250");
+  CHECK(settings.setpoint == 216 && strcmp(settingsSource, "defaults") == 0,
+        "invalid setpoints ignored");
+  mqttClient.deliver("espresso/set/setpoint", " 210.5 ");
+  CHECK(settings.setpoint == 210.5f && strcmp(settingsSource, "eeprom") == 0,
+        "setpoint applied and saved (%.1f, %s)", settings.setpoint,
+        settingsSource);
+  loadSettings();
+  CHECK(settings.setpoint == 210.5f, "setpoint survives a reboot");
+  runFor(2);
+  CHECK(jsonNum(published(STATUS_TOPIC).back(), "BrewSetpoint") == 210.5,
+        "status reports the new setpoint");
+
+  // Steam switch
+  post(handleSetvals, {{"steamsetpoint", "290"}, {"steamtime", "120"}});
+  mqttClient.deliver("espresso/set/steam", "ON");
+  CHECK(mode == MODE_STEAM && steamTarget == 290 && steamDurationMs == 120000,
+        "steam on uses the saved steam settings");
+  runFor(2);
+  CHECK(published(STATUS_TOPIC).back().find("\"Mode\":\"steam\"") !=
+            std::string::npos,
+        "status shows steam (switch state)");
+  mqttClient.deliver("espresso/set/steam", "OFF");
+  CHECK(mode == MODE_PID, "steam off cancels");
+  post(handleSteam, {});
+  CHECK(server.lastCode == 200 && mode == MODE_STEAM && steamTarget == 290,
+        "/steam without arguments uses the saved steam settings");
+  post(handleSteam, {{"cancel", "1"}});
+
+  // Broker connection lost: discovery is sent again on reconnect
+  mqttClient.isConnected = false;
+  mqttClient.subscriptions.clear();
+  runFor(5);
+  CHECK(configs().size() == 2 * first.size() &&
+            mqttClient.subscriptions.size() == 1,
+        "re-announced and re-subscribed after reconnect");
+}
+
 // Built with BREW_SENSE_PIN set: shots come from the pump input
 void scenarioPump() {
   setup();
@@ -423,6 +523,7 @@ int main(int argc, char **argv) {
   else if (s == "autotune") scenarioAutotune();
   else if (s == "ota") scenarioOta();
   else if (s == "pump") scenarioPump();
+  else if (s == "homeassistant") scenarioHomeAssistant();
   else {
     fprintf(stderr, "unknown scenario '%s'\n", s.c_str());
     return 2;

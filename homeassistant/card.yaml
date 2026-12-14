@@ -1,0 +1,36 @@
+# Dashboard card for the entities the controller creates through MQTT
+# discovery (paste into a dashboard's raw configuration editor). Replace
+# switch.smart_outlet with whatever powers the machine, or remove it.
+type: vertical-stack
+cards:
+  - type: horizontal-stack
+    cards:
+      - type: entity
+        entity: sensor.espresso_boiler_temperature
+        name: Boiler
+      - type: entity
+        entity: binary_sensor.espresso_ready
+        name: Ready
+      - type: entity
+        entity: sensor.espresso_mode
+        name: Mode
+  - type: entities
+    title: Espresso Machine
+    show_header_toggle: false
+    entities:
+      - entity: switch.smart_outlet
+        name: Power
+        icon: mdi:coffee-maker
+      - entity: number.espresso_brew_setpoint
+      - entity: switch.espresso_steam
+      - entity: sensor.espresso_last_shot_drop
+      - entity: sensor.espresso_uptime
+  - type: history-graph
+    hours_to_show: 1
+    entities:
+      - entity: sensor.espresso_boiler_temperature
+      - entity: sensor.espresso_setpoint
+  - type: history-graph
+    hours_to_show: 1
+    entities:
+      - entity: sensor.espresso_heater_output
