@@ -1,0 +1,34 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run simulation scenarios
+        run: make -C test
+
+  compile:
+    runs-on: ubuntu-latest
+    env:
+      ESP8266_INDEX: https://arduino.esp8266.com/stable/package_esp8266com_index.json
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP8266 core and libraries
+        run: |
+          arduino-cli core update-index --additional-urls "$ESP8266_INDEX"
+          arduino-cli core install esp8266:esp8266 --additional-urls "$ESP8266_INDEX"
+          arduino-cli lib install "Adafruit MAX31865 library" ArduinoJson MQTT
+      # Compile check only. The binary has placeholder WiFi credentials from
+      # the template, so it is deliberately not published: flashing it would
+      # take the controller off the network.
+      - name: Compile for ESP8266
+        run: |
+          cp project/secrets.h.template project/secrets.h
+          arduino-cli compile --fqbn esp8266:esp8266:nodemcuv2 \
+            --additional-urls "$ESP8266_INDEX" --warnings default project
