@@ -1,2 +1,4 @@
 project/secrets.h
 **.vscode/
+test/build/
+project/build/

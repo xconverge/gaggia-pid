@@ -7,7 +7,9 @@
 #include <EEPROM.h>
 #include <ESP8266WebServer.h>
 #include <ESP8266WiFi.h>
+#include <ESP8266HTTPUpdateServer.h>
 #include <ESP8266mDNS.h>
+#include <Updater.h>
 #include <MQTT.h>  // https://github.com/256dpi/arduino-mqtt
 
 #include "PidController.h"
@@ -93,21 +95,31 @@ const float STEAM_HYST_F = 5.0f;
 const float STEAM_ANTICIPATION_S = 4.0f;
 
 // ---------------------------------------------------------------------------
-// Brew boost (feed-forward when a shot starts)
+// Shot detection, brew boost (feed-forward) and shot events
 // ---------------------------------------------------------------------------
 // Slope is measured across this span of samples
 const uint32_t SLOPE_WINDOW_MS = 2000;
 // Only detect a shot when the boiler is within this band of the brew setpoint
-const float BOOST_BAND_BELOW_F = 15.0f;
-const float BOOST_BAND_ABOVE_F = 10.0f;
-// Minimum time between boosts
-const uint32_t BOOST_LOCKOUT_MS = 30000;
+const float SHOT_BAND_BELOW_F = 15.0f;
+const float SHOT_BAND_ABOVE_F = 10.0f;
+// A shot has recovered once the boiler is back within this of the setpoint
+const float SHOT_RECOVERED_BAND_F = 1.0f;
+// A new shot can start before the previous one recovered once the boiler has
+// risen this far off the previous shot's low
+const float SHOT_REARM_RISE_F = 2.0f;
+// After recovery, keep watching this long to measure overshoot
+const uint32_t SHOT_OVERSHOOT_WINDOW_MS = 90000;
+// Give up on a shot that hasn't recovered after this long
+const uint32_t SHOT_TIMEOUT_MS = 5UL * 60UL * 1000UL;
 
 // ---------------------------------------------------------------------------
 // Ready indicator
 // ---------------------------------------------------------------------------
 const float READY_BAND_F = 2.0f;
 const uint32_t READY_HOLD_MS = 60000;
+// If the boiler is already this close to the setpoint at power-on, the machine
+// was on recently and the group is assumed warm, so warm-up is skipped
+const float WARM_START_MARGIN_F = 30.0f;
 
 // ---------------------------------------------------------------------------
 // Network
@@ -115,6 +127,7 @@ const uint32_t READY_HOLD_MS = 60000;
 const char *DEVICE_NAME = "espresso";
 const char *STATUS_TOPIC = "espresso/status";
 const char *AVAIL_TOPIC = "espresso/availability";
+const char *SHOT_TOPIC = "espresso/shot";
 const uint32_t MQTT_BACKOFF_MIN_MS = 2000;
 const uint32_t MQTT_BACKOFF_MAX_MS = 60000;
 
@@ -132,8 +145,9 @@ struct Settings {
   float kd;
   float beta;  // setpoint weight: 0 = P on measurement, 1 = P on error
   uint32_t boostEnabled;
-  float boostSlope;  // deg F/s drop that counts as a shot starting
-  uint32_t boostMs;  // max boost duration
+  float boostSlope;    // deg F/s drop that counts as a shot starting
+  uint32_t boostMs;    // max boost duration
+  uint32_t warmupMin;  // minutes after power-on before Ready can be true
   uint32_t crc;
 };
 
@@ -149,6 +163,7 @@ enum Mode { MODE_PID, MODE_BOOST, MODE_STEAM, MODE_AUTOTUNE, MODE_FAULT };
 // ---------------------------------------------------------------------------
 Adafruit_MAX31865 thermo(MAX_CS, MAX_SDI, MAX_SDO, MAX_CLK);
 ESP8266WebServer server(80);
+ESP8266HTTPUpdateServer httpUpdater;
 WiFiClient net;
 MQTTClient mqttClient(1024);
 
@@ -191,8 +206,22 @@ bool steamHeating = false;
 // Brew boost
 uint32_t boostStartMs = 0;
 float boostSavedOutput = 0;
-bool boostHasRun = false;
-uint32_t lastBoostEndMs = 0;
+
+// Shot tracking
+bool shotActive = false;
+bool shotRecovered = false;
+bool shotBoosted = false;
+uint32_t shotStartMs = 0;
+uint32_t shotRecoveredMs = 0;
+uint32_t shotBoostMs = 0;
+float shotStartTemp = 0;
+float shotMinTemp = 0;
+float shotMaxAfter = 0;
+uint32_t shotCount = 0;
+// Last completed shot, for /json
+float lastShotDrop = 0;
+float lastShotRecoverS = 0;
+float lastShotOvershoot = 0;
 
 // Runaway watchdog
 bool runawayTracking = false;
@@ -203,6 +232,7 @@ float runawayStartTemp = 0;
 bool inBand = false;
 uint32_t inBandSinceMs = 0;
 bool ready = false;
+bool warmStart = false;
 
 // Network
 bool wifiWasConnected = false;
@@ -226,6 +256,9 @@ bool inRange(float v, float lo, float hi) {
   return v >= lo && v <= hi;
 }
 
+// Round to 2 decimal places for telemetry
+float r2(float v) { return roundf(v * 100.0f) / 100.0f; }
+
 uint32_t crc32(const uint8_t *data, size_t len) {
   uint32_t crc = 0xFFFFFFFF;
   while (len--) {
@@ -246,7 +279,7 @@ bool settingsValid(const Settings &s) {
          inRange(s.kp, 0, KP_MAX) && inRange(s.ki, 0, KI_MAX) &&
          inRange(s.kd, 0, KD_MAX) && inRange(s.beta, 0, 1) &&
          s.boostEnabled <= 1 && inRange(s.boostSlope, 0.05f, 10.0f) &&
-         s.boostMs <= 60000;
+         s.boostMs <= 60000 && s.warmupMin <= 60;
 }
 
 Settings defaultSettings() {
@@ -265,6 +298,7 @@ Settings defaultSettings() {
   s.boostEnabled = 1;
   s.boostSlope = 0.5f;
   s.boostMs = 10000;
+  s.warmupMin = 15;
   return s;
 }
 
@@ -478,14 +512,88 @@ bool brewSenseActive() {
   return BREW_SENSE_PIN >= 0 && digitalRead(BREW_SENSE_PIN) == LOW;
 }
 
-bool shouldBoost(uint32_t nowMs, float t) {
-  if (!settings.boostEnabled || settings.boostMs == 0) return false;
-  if (boostHasRun && nowMs - lastBoostEndMs < BOOST_LOCKOUT_MS) return false;
-  // Don't boost while cooling down from steam (flushing would look like a shot)
-  if (t > settings.setpoint + BOOST_BAND_ABOVE_F) return false;
+// A new shot can be detected when none is being tracked, or once the previous
+// one is clearly recovering (temperature back up off its low), so a second
+// shot pulled during recovery is still caught but a single long shot isn't
+// counted twice
+bool shotStarting(float t) {
+  if (shotActive && !shotRecovered && t < shotMinTemp + SHOT_REARM_RISE_F) {
+    return false;
+  }
+  // Not while cooling down from steam (flushing would look like a shot)
+  if (t > settings.setpoint + SHOT_BAND_ABOVE_F) return false;
   if (brewSenseActive()) return true;
-  if (t < settings.setpoint - BOOST_BAND_BELOW_F) return false;
+  if (t < settings.setpoint - SHOT_BAND_BELOW_F) return false;
   return slopeFps <= -settings.boostSlope;
+}
+
+void publishShot() {
+  shotActive = false;
+  shotCount++;
+  lastShotDrop = shotStartTemp - shotMinTemp;
+  lastShotRecoverS =
+      shotRecovered ? (shotRecoveredMs - shotStartMs) / 1000.0f : -1.0f;
+  lastShotOvershoot =
+      shotRecovered ? fmaxf(0, shotMaxAfter - settings.setpoint) : 0;
+
+  Serial.printf("Shot %lu: drop %.1fF, recovered in %.0fs, overshoot %.1fF\n",
+                (unsigned long)shotCount, lastShotDrop, lastShotRecoverS,
+                lastShotOvershoot);
+  if (!mqttClient.connected()) return;
+
+#if ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  DynamicJsonDocument doc(512);
+#endif
+  doc["Shot"] = shotCount;
+  doc["Uptime"] = shotStartMs / 1000;
+  doc["Setpoint"] = r2(settings.setpoint);
+  doc["StartTemp"] = r2(shotStartTemp);
+  doc["MinTemp"] = r2(shotMinTemp);
+  doc["Drop"] = r2(lastShotDrop);
+  doc["RecoverS"] = r2(lastShotRecoverS);
+  doc["Overshoot"] = r2(lastShotOvershoot);
+  doc["Boosted"] = shotBoosted;
+  doc["BoostS"] = r2(shotBoostMs / 1000.0f);
+  char buf[384];
+  serializeJson(doc, buf, sizeof(buf));
+  mqttClient.publish(SHOT_TOPIC, buf);
+}
+
+void startShot(uint32_t nowMs, float t) {
+  if (shotActive) publishShot();  // previous shot was in its overshoot window
+  shotActive = true;
+  shotRecovered = false;
+  shotBoosted = false;
+  shotBoostMs = 0;
+  shotStartMs = nowMs;
+  shotStartTemp = t;
+  shotMinTemp = t;
+  shotMaxAfter = t;
+}
+
+void trackShot(uint32_t nowMs, float t) {
+  if (!shotActive) return;
+  if (mode == MODE_STEAM || mode == MODE_AUTOTUNE || mode == MODE_FAULT) {
+    shotActive = false;  // interrupted, don't report
+    return;
+  }
+
+  if (!shotRecovered) {
+    if (t < shotMinTemp) shotMinTemp = t;
+    if (mode != MODE_BOOST && nowMs - shotStartMs >= 5000 && slopeFps >= 0 &&
+        t >= settings.setpoint - SHOT_RECOVERED_BAND_F) {
+      shotRecovered = true;
+      shotRecoveredMs = nowMs;
+      shotMaxAfter = t;
+    } else if (nowMs - shotStartMs >= SHOT_TIMEOUT_MS) {
+      publishShot();
+    }
+  } else {
+    if (t > shotMaxAfter) shotMaxAfter = t;
+    if (nowMs - shotRecoveredMs >= SHOT_OVERSHOOT_WINDOW_MS) publishShot();
+  }
 }
 
 void checkRunaway(uint32_t nowMs, float t) {
@@ -510,13 +618,24 @@ void checkRunaway(uint32_t nowMs, float t) {
   }
 }
 
+void noteFirstReading(float t) {
+  warmStart = t >= settings.setpoint - WARM_START_MARGIN_F;
+}
+
+uint32_t warmupRemainingS() {
+  if (warmStart) return 0;
+  const uint32_t warmupMs = settings.warmupMin * 60000UL;
+  const uint32_t up = millis();
+  return up >= warmupMs ? 0 : (warmupMs - up) / 1000;
+}
+
 void updateReady(uint32_t nowMs, float t) {
   if (mode == MODE_PID && fabsf(t - settings.setpoint) <= READY_BAND_F) {
     if (!inBand) {
       inBand = true;
       inBandSinceMs = nowMs;
     }
-    ready = nowMs - inBandSinceMs >= READY_HOLD_MS;
+    ready = nowMs - inBandSinceMs >= READY_HOLD_MS && warmupRemainingS() == 0;
   } else {
     inBand = false;
     ready = false;
@@ -545,6 +664,7 @@ void controlTick(uint32_t nowMs) {
   }
 
   const bool recovering = !haveTemp || sensorFaulted();
+  if (!haveTemp) noteFirstReading(t);
   sensorFaultCount = 0;
   tempActual = t;
   haveTemp = true;
@@ -591,8 +711,7 @@ void controlTick(uint32_t nowMs) {
       // End after boostMs, or once the boiler is back at setpoint and rising
       if (nowMs - boostStartMs >= settings.boostMs ||
           (t >= settings.setpoint && slopeFps > 0)) {
-        boostHasRun = true;
-        lastBoostEndMs = nowMs;
+        shotBoostMs = nowMs - boostStartMs;
         resumePid(nowMs, boostSavedOutput);
         duty = boostSavedOutput;
       } else {
@@ -601,13 +720,17 @@ void controlTick(uint32_t nowMs) {
       break;
 
     case MODE_PID:
-      if (shouldBoost(nowMs, t)) {
-        boostSavedOutput = pid.output();
-        boostStartMs = nowMs;
-        mode = MODE_BOOST;
-        duty = 100;
-        Serial.println("Brew detected, boosting");
-        break;
+      if (shotStarting(t)) {
+        startShot(nowMs, t);
+        Serial.println("Shot detected");
+        if (settings.boostEnabled && settings.boostMs > 0) {
+          boostSavedOutput = pid.output();
+          boostStartMs = nowMs;
+          shotBoosted = true;
+          mode = MODE_BOOST;
+          duty = 100;
+          break;
+        }
       }
       {
         const float dt = (nowMs - lastPidMs) / 1000.0f;
@@ -626,14 +749,13 @@ void controlTick(uint32_t nowMs) {
   if (t >= MAX_BOILER_TEMP_F) duty = 0;
 
   checkRunaway(nowMs, t);
+  trackShot(nowMs, t);
   updateReady(nowMs, t);
 }
 
 // ---------------------------------------------------------------------------
 // Status JSON
 // ---------------------------------------------------------------------------
-float r2(float v) { return roundf(v * 100.0f) / 100.0f; }
-
 const char *buildStatusJson() {
 #if ARDUINOJSON_VERSION_MAJOR >= 7
   JsonDocument doc;
@@ -660,6 +782,14 @@ const char *buildStatusJson() {
   doc["BoostSlope"] = settings.boostSlope;
   doc["BoostMs"] = settings.boostMs;
   doc["Ready"] = ready;
+  doc["WarmupRemaining"] = warmupRemainingS();
+  doc["WarmupMin"] = settings.warmupMin;
+  doc["Shots"] = shotCount;
+  if (shotCount > 0) {
+    doc["LastShotDrop"] = r2(lastShotDrop);
+    doc["LastShotRecoverS"] = r2(lastShotRecoverS);
+    doc["LastShotOvershoot"] = r2(lastShotOvershoot);
+  }
   doc["SensorFault"] = sensorFaulted() ? lastFaultCode : 0;
   doc["Fault"] = faultReason;
   doc["autotuning"] = mode == MODE_AUTOTUNE;
@@ -707,12 +837,16 @@ int parseArg(const char *name, float lo, float hi, float &out, String &msg) {
 void handleRoot() {
   String s = "Gaggia PID " FIRMWARE_VERSION "\n\n";
   s += "GET  /json\n";
-  s += "POST /set            setpoint kp ki kd beta boost boostslope boostms\n";
+  s += "POST /set            setpoint kp ki kd beta boost boostslope boostms "
+       "warmup\n";
   s += "POST /save\n";
   s += "POST /steam          setpoint duration | cancel\n";
   s += "POST /autotunestart  step noise\n";
   s += "POST /autotunestop\n";
   s += "POST /reset          clear a latched fault\n";
+#ifdef OTA_PASSWORD
+  s += "GET/POST /update     firmware upload (user admin, OTA_PASSWORD)\n";
+#endif
   server.send(200, "text/plain", s);
 }
 
@@ -769,6 +903,12 @@ void handleSetvals() {
   bad |= r < 0;
   parsed += r > 0;
 
+  if ((r = parseArg("warmup", 0, 60, f, err)) > 0) {
+    next.warmupMin = (uint32_t)f;
+  }
+  bad |= r < 0;
+  parsed += r > 0;
+
   if (bad) {
     server.send(400, "text/plain", err + "Nothing was changed.\n");
     return;
@@ -789,7 +929,8 @@ void handleSetvals() {
          "\n";
   msg += "boost=" + String(settings.boostEnabled) +
          " boostslope=" + String(settings.boostSlope, 2) +
-         " boostms=" + String(settings.boostMs) + "\n";
+         " boostms=" + String(settings.boostMs) +
+         " warmup=" + String(settings.warmupMin) + "\n";
   server.send(200, "text/plain", msg);
 }
 
@@ -969,6 +1110,7 @@ void setup() {
   // Take a reading before the PID starts so the first step has no kick
   float t;
   if (readSensor(t)) {
+    noteFirstReading(t);
     tempActual = t;
     haveTemp = true;
     pushHistory(millis(), t);
@@ -995,6 +1137,21 @@ void setup() {
   server.on("/autotunestop", HTTP_POST, handleAutotuneStop);
   server.on("/reset", HTTP_POST, handleReset);
   server.onNotFound(handleNotFound);
+#ifdef OTA_PASSWORD
+  // Firmware upload over HTTP. Only needs this device to be reachable, unlike
+  // ArduinoOTA, which needs mDNS discovery and a connection back to the
+  // uploading machine. The control loop keeps running during the upload and
+  // the device reboots into the new image when it completes.
+  httpUpdater.setup(&server, "/update", "admin", OTA_PASSWORD);
+  // The upload is read inside a single handleClient() call, so the control
+  // loop is blocked for its duration. Keep the heater off while flashing.
+  Update.onProgress([](size_t, size_t) {
+    duty = 0;
+    setHeater(false);
+  });
+#else
+  Serial.println("OTA_PASSWORD not set, firmware upload disabled");
+#endif
   server.begin();
 
   if (mqttConfigured()) {

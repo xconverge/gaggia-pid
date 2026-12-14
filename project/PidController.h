@@ -59,6 +59,10 @@ class PidController {
     return output_;
   }
 
+  float kp() const { return kp_; }
+  float ki() const { return ki_; }
+  float kd() const { return kd_; }
+  float beta() const { return beta_; }
   float output() const { return output_; }
   float pTerm() const { return pTerm_; }
   float iTerm() const { return sum_; }

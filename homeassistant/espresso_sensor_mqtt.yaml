@@ -29,8 +29,17 @@ sensor:
     availability_topic: "espresso/availability"
     value_template: "{{ value_json.Mode }}"
 
+# Per-shot events (published on espresso/shot when each shot has recovered).
+# State is the temperature drop; the other fields are attributes.
+  - name: espresso last shot
+    state_topic: "espresso/shot"
+    value_template: "{{ value_json.Drop }}"
+    unit_of_measurement: "degrees"
+    json_attributes_topic: "espresso/shot"
+
 binary_sensor:
   - name: espresso ready
     state_topic: "espresso/status"
     availability_topic: "espresso/availability"
     value_template: "{{ 'ON' if value_json.Ready else 'OFF' }}"
+
