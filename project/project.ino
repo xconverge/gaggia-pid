@@ -313,9 +313,6 @@ Settings defaultSettings() {
   s.magic = SETTINGS_MAGIC;
   s.version = SETTINGS_VERSION;
   s.setpoint = 216.0f;
-  // Equivalent to what v1 actually ran: PID_v1 with Kp=4.5 Ki=0.125 Kd=0.2
-  // and SampleTime=50ms, but a measured ~170ms loop, so the effective Ki and
-  // Kd were ~0.037 and ~0.68.
   s.kp = 4.5f;
   s.ki = 0.037f;
   s.kd = 0.68f;
