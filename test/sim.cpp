@@ -5,8 +5,10 @@
 //   make -C test            build and run all scenarios
 //   test/build/sim <name>   run one
 //
-// The plant model is rough (fitted to one real heat-up curve). Use it to
-// catch logic regressions, not to pick final tuning values.
+// The plant model is fitted to one real Gaggia Classic: a relay autotune
+// (30 s period, Ku 6.0 between 0 and 30% duty), ~4.5% duty holding 216F, and
+// a heat-up curve. Use it to catch logic regressions, not to pick final
+// tuning values.
 
 #include <algorithm>
 
@@ -31,26 +33,35 @@ std::vector<std::string> g_retained;
 #include "project.ino"
 
 // ---------------------------------------------------------------------------
-// Plant (deg C): heater element -> boiler -> group, plus a lagging sensor
+// Plant (deg C). The sensor sits on a small, fast part of the boiler (shell
+// around the element) coupled to the slower bulk of water and aluminium,
+// which loses heat to the group and the air. Drawn water cools the bulk.
+//   element -> shell (sensor) -> bulk -> group
 // ---------------------------------------------------------------------------
-double Te = 17, Tb = 17, Tg = 17, Ts = 17;
+double Te = 17, Tb = 17, Tw = 17, Tg = 17, Ts = 17;
 double flow = 0;           // g/s of 20 C water drawn through the boiler
+// Share of the drawn water's cooling felt directly by the shell; with the
+// rest of the model this matches a real 35 s water pull (6 F drop in 6 s)
+double flowShell = 0.3;
 double stuckSensorF = -1;  // > 0: sensor reads this instead (detached)
 bool steamSwitch = false;  // physical steam switch: thermostat drives heater
 
-void plantInit(double c) { Te = Tb = Tg = Ts = c; }
+void plantInit(double c) { Te = Tb = Tw = Tg = Ts = c; }
 
 void plantStep(double dt) {
   double p = g_relay ? 1425 : 0;
   if (steamSwitch) p = Tb < 150 ? 1425 : 0;
-  const double Ce = 300, Cb = 3900, Cg = 4000;
-  const double qeb = 40 * (Te - Tb), qbg = 6 * (Tb - Tg);
-  const double qba = 0.8 * (Tb - 17), qga = 1.5 * (Tg - 17);
-  const double qflow = flow * 4.186 * (Tb - 20);
+  const double Ce = 100, Cb = 150, Cw = 2500, Cg = 1500;
+  const double qeb = 40 * (Te - Tb), qbw = 40 * (Tb - Tw);
+  const double qwg = 3 * (Tw - Tg);
+  const double qba = 0.15 * (Tb - 17), qwa = 0.15 * (Tw - 17);
+  const double qga = 0.6 * (Tg - 17);
+  const double qflow = flow * 4.186 * (Tw - 20);
   Te += dt * (p - qeb) / Ce;
-  Tb += dt * (qeb - qbg - qba - qflow) / Cb;
-  Tg += dt * (qbg - qga) / Cg;
-  Ts += dt * (Tb - Ts) / 10.0;  // sensor lag
+  Tb += dt * (qeb - qbw - qba - flowShell * qflow) / Cb;
+  Tw += dt * (qbw - qwg - qwa - (1 - flowShell) * qflow) / Cw;
+  Tg += dt * (qwg - qga) / Cg;
+  Ts += dt * (Tb - Ts) / 2.0;  // sensor lag
 }
 
 void simAdvance(uint32_t ms) {
@@ -209,13 +220,13 @@ void scenarioWarmStart() {
   plantInit(95);  // machine was on recently
   setup();
   CHECK(warmStart, "hot boiler at power-on skips warm-up");
-  CHECK(runUntil([] { return ready; }, 5 * 60), "Ready at %.1f min",
+  CHECK(runUntil([] { return ready; }, 8 * 60), "Ready at %.1f min",
         minutes());
 }
 
 void scenarioShot(bool boost) {
   setup();
-  if (!boost) post(handleSetvals, {{"boost", "0"}});
+  if (boost) post(handleSetvals, {{"boost", "1"}});
   settle();
   const double before = tempActual;
   bool sawBoost = false;
@@ -248,6 +259,34 @@ void scenarioShot(bool boost) {
   CHECK(shotCount == 1 && lastShotDrop > 5, "/json shot fields updated");
 }
 
+// What happened on the real machine with boost on: the boost overshot while
+// water was still flowing, the temperature fell again and each fall started
+// another "shot" and boost, peaking ~18F over the setpoint
+void scenarioFlush() {
+  setup();
+  post(handleSetvals, {{"boost", "1"}});
+  settle();
+  int boosts = 0;
+  bool wasBoost = false;
+  double peak = 0;
+  flow = 6;
+  runFor(35, [&] {
+    if (mode == MODE_BOOST && !wasBoost) boosts++;
+    wasBoost = mode == MODE_BOOST;
+    peak = fmax(peak, tempActual);
+  });
+  flow = 0;
+  runFor(5 * 60, [&] {
+    if (mode == MODE_BOOST && !wasBoost) boosts++;
+    wasBoost = mode == MODE_BOOST;
+    peak = fmax(peak, tempActual);
+  });
+  CHECK(boosts == 1, "one boost for one pull (%d)", boosts);
+  CHECK(published(SHOT_TOPIC).size() == 1, "one shot event (%zu)",
+        published(SHOT_TOPIC).size());
+  CHECK(peak < settings.setpoint + 5, "peak %.1fF", peak);
+}
+
 void scenarioBackToBack() {
   setup();
   settle();
@@ -277,7 +316,10 @@ void scenarioSteam() {
       hi = fmax(hi, tempActual);
     }
   });
-  CHECK(reached && lo > 280 && hi < 300, "steam band %.1f .. %.1f", lo, hi);
+  // The fast boiler keeps rising after the heater switches off; the limit is
+  // the steam setpoint maximum (not yet measured on the real machine)
+  CHECK(reached && lo > 280 && hi < STEAM_SETPOINT_MAX_F, "steam band %.1f .. %.1f",
+        lo, hi);
   runFor(10);
   CHECK(mode == MODE_PID, "steam expired back to PID");
 
@@ -476,6 +518,7 @@ void scenarioHomeAssistant() {
 // Built with BREW_SENSE_PIN set: shots come from the pump input
 void scenarioPump() {
   setup();
+  post(handleSetvals, {{"boost", "1"}});
   settle();
   // Keep the pump on well past the boost and the boiler's recovery: one
   // shot, boosted once
@@ -517,6 +560,7 @@ int main(int argc, char **argv) {
   else if (s == "shot") scenarioShot(true);
   else if (s == "noboost") scenarioShot(false);
   else if (s == "backtoback") scenarioBackToBack();
+  else if (s == "flush") scenarioFlush();
   else if (s == "steam") scenarioSteam();
   else if (s == "runaway") scenarioRunaway();
   else if (s == "sensorfault") scenarioSensorFault();

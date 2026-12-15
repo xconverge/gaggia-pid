@@ -100,16 +100,25 @@ const float STEAM_ANTICIPATION_S = 4.0f;
 // ---------------------------------------------------------------------------
 // Shot detection, brew boost (feed-forward) and shot events
 // ---------------------------------------------------------------------------
-// Slope is measured across this span of samples
-const uint32_t SLOPE_WINDOW_MS = 2000;
-// Only detect a shot when the boiler is within this band of the brew setpoint
+// Slope is measured across this span of samples. One PWM window, so the
+// ripple from the heater switching on and off within a window cancels out.
+const uint32_t SLOPE_WINDOW_MS = PWM_WINDOW_MS;
+// Only detect a shot when the boiler is within this band of the brew setpoint.
+// A fall from further above it is the boiler cooling after steam, or settling
+// from an overshoot while water is still flowing, not a new shot.
 const float SHOT_BAND_BELOW_F = 15.0f;
-const float SHOT_BAND_ABOVE_F = 10.0f;
+const float SHOT_BAND_ABOVE_F = 2.0f;
+// The temperature can fall more than once during one pull (e.g. after a
+// boost), so the slope doesn't start a new shot within this long of the last
+const uint32_t SHOT_MIN_INTERVAL_MS = 60000;
 // A shot has recovered once the boiler is back within this of the setpoint
 const float SHOT_RECOVERED_BAND_F = 1.0f;
 // A new shot can start before the previous one recovered once the boiler has
 // risen this far off the previous shot's low
 const float SHOT_REARM_RISE_F = 2.0f;
+// Brew boost ends once the boiler is rising and (temp + rise rate * this)
+// reaches the setpoint: the element keeps heating after it is switched off
+const float BOOST_ANTICIPATION_S = 4.0f;
 // After recovery, keep watching this long to measure overshoot
 const uint32_t SHOT_OVERSHOOT_WINDOW_MS = 90000;
 // Give up on a shot that hasn't recovered after this long
@@ -202,7 +211,7 @@ uint8_t sensorFaultCount = 0;
 uint8_t lastFaultCode = 0;
 
 // Temperature history for slope detection
-const int HIST_LEN = 8;
+const int HIST_LEN = SLOPE_WINDOW_MS / SAMPLE_MS + 2;
 float histTemp[HIST_LEN];
 uint32_t histMs[HIST_LEN];
 int histHead = 0;
@@ -230,6 +239,7 @@ float boostSavedOutput = 0;
 bool pumpWasOn = false;
 bool pumpStarted = false;  // pump switched on this tick (brew sense pin)
 bool shotActive = false;
+bool shotStartedOnce = false;
 bool shotRecovered = false;
 bool shotBoosted = false;
 uint32_t shotStartMs = 0;
@@ -317,9 +327,11 @@ Settings defaultSettings() {
   s.ki = 0.037f;
   s.kd = 0.68f;
   s.beta = 0.0f;
-  s.boostEnabled = 1;
+  // Off until tuned on the machine: on a Gaggia Classic, 10 s of boost
+  // overshot by ~10F and the PID alone recovers quickly
+  s.boostEnabled = 0;
   s.boostSlope = 0.5f;
-  s.boostMs = 10000;
+  s.boostMs = 3000;
   s.warmupMin = 15;
   s.steamSetpoint = 295.0f;
   s.steamSeconds = STEAM_DEFAULT_S;
@@ -559,8 +571,7 @@ void updatePumpSense() {
 #endif
 }
 
-bool shotStarting(float t) {
-  // Not while cooling down from steam (flushing would look like a shot)
+bool shotStarting(uint32_t nowMs, float t) {
   if (t > settings.setpoint + SHOT_BAND_ABOVE_F) return false;
 #if BREW_SENSE_PIN >= 0
   // The pump input is authoritative when wired
@@ -571,6 +582,9 @@ bool shotStarting(float t) {
   // a second shot pulled during recovery is still caught but a single long
   // shot isn't counted twice
   if (shotActive && !shotRecovered && t < shotMinTemp + SHOT_REARM_RISE_F) {
+    return false;
+  }
+  if (shotStartedOnce && nowMs - shotStartMs < SHOT_MIN_INTERVAL_MS) {
     return false;
   }
   if (t < settings.setpoint - SHOT_BAND_BELOW_F) return false;
@@ -611,6 +625,7 @@ void publishShot() {
 void startShot(uint32_t nowMs, float t) {
   if (shotActive) publishShot();  // previous shot was in its overshoot window
   shotActive = true;
+  shotStartedOnce = true;
   shotRecovered = false;
   shotBoosted = false;
   shotBoostMs = 0;
@@ -765,9 +780,11 @@ void controlTick(uint32_t nowMs) {
       break;
 
     case MODE_BOOST:
-      // End after boostMs, or once the boiler is back at setpoint and rising
+      // End after boostMs, or once the boiler is rising fast enough to reach
+      // the setpoint on the element's stored heat
       if (nowMs - boostStartMs >= settings.boostMs ||
-          (t >= settings.setpoint && slopeFps > 0)) {
+          (slopeFps > 0 &&
+           t + slopeFps * BOOST_ANTICIPATION_S >= settings.setpoint)) {
         shotBoostMs = nowMs - boostStartMs;
         resumePid(nowMs, boostSavedOutput);
         duty = boostSavedOutput;
@@ -777,7 +794,7 @@ void controlTick(uint32_t nowMs) {
       break;
 
     case MODE_PID:
-      if (shotStarting(t)) {
+      if (shotStarting(nowMs, t)) {
         startShot(nowMs, t);
         Serial.println("Shot detected");
         if (settings.boostEnabled && settings.boostMs > 0) {
