@@ -15,7 +15,7 @@
 #include "RelayAutotune.h"
 #include "secrets.h"
 
-#define FIRMWARE_VERSION "2.0.0"
+#define FIRMWARE_VERSION "2.0.1"
 
 #ifndef MQTT_PORT
 #define MQTT_PORT 1883
