@@ -1,8 +1,8 @@
 CXX ?= c++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter
 
-SCENARIOS = settings heatup warmstart shot noboost backtoback steam runaway \
-            sensorfault autotune ota homeassistant
+SCENARIOS = settings heatup warmstart shot noboost flush backtoback steam \
+            runaway sensorfault autotune ota homeassistant
 # Run against a build with the pump-sense input enabled
 PUMP_SCENARIOS = pump
 BUILD = build
