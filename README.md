@@ -58,7 +58,7 @@ applied if any is invalid. Changes are live immediately but not persisted:
 curl -d "setpoint=200" -X POST espresso.local/set
 curl -d "kp=4.5&ki=0.037&kd=0.68" -X POST espresso.local/set
 curl -d "beta=0.3" -X POST espresso.local/set           # 0 = P on measurement, 1 = P on error
-curl -d "boost=1&boostslope=0.5&boostms=10000" -X POST espresso.local/set
+curl -d "boost=1&boostslope=0.5&boostms=3000" -X POST espresso.local/set
 curl -d "warmup=15" -X POST espresso.local/set          # minutes before Ready (0-60)
 curl -d "steamsetpoint=295&steamtime=300" -X POST espresso.local/set  # steam defaults
 ```
@@ -121,7 +121,7 @@ recovers):
 
 ```json
 {"Shot":3,"Uptime":1508,"Setpoint":216,"StartTemp":213.5,"MinTemp":201.2,
- "Drop":12.3,"RecoverS":95.5,"Overshoot":1.0,"Boosted":true,"BoostS":10}
+ "Drop":12.3,"RecoverS":95.5,"Overshoot":1.0,"Boosted":true,"BoostS":3}
 ```
 
 `RecoverS` is the time from detection until the boiler is back within 1 °F of
@@ -158,13 +158,21 @@ publish them retained: a retained `ON` would start steam on every reconnect.
 real elapsed time, so Ki (1/s) and Kd (s) mean what they say. The SSR is
 time-proportioned over a 5 s window.
 
-**Shot detection and brew boost.** A shot is detected when the boiler is near
-the setpoint and the temperature falls faster than `boostslope` °F/s (cold
-water coming in). With boost on, the heater then runs at 100 % for up to
-`boostms` and hands back to the PID at its pre-shot output. `boost=0` turns
-off the boost only; shots are still detected and reported. A second shot is
-picked up once the boiler has risen 2 °F off the previous shot's low, so
-back-to-back shots each count.
+**Shot detection and brew boost.** A shot is detected when the boiler is
+within 15 °F below to 2 °F above the setpoint and the temperature falls
+faster than `boostslope` °F/s (cold water coming in). The slope is measured
+over one 5 s heater window, so the heater's own on/off ripple doesn't count.
+One pull is one shot: no new shot starts within 60 s of the last. Back-to-back
+shots further apart each count.
+
+Brew boost is **off by default**. With `boost=1`, the heater runs at 100 % for
+up to `boostms` (default 3 s) when a shot is detected, ending early once the
+boiler is rising fast enough to reach the setpoint on the element's stored
+heat, then hands back to the PID at its pre-shot output. On a Gaggia Classic
+the boiler reacts within seconds: the original 10 s boost overshot by ~10 °F
+and, with water still flowing, retriggered itself up to 234 °F. Without boost
+the PID recovers on its own; only turn it on after checking a few
+`espresso/shot` events.
 
 If a pump/brew-switch input is wired (e.g. an optocoupler, active low), set
 `BREW_SENSE_PIN` in the sketch or `#define` it in `secrets.h`. Each time the
@@ -198,7 +206,7 @@ the moment between reset and `setup()`.
 
 v2 uses a new EEPROM format (magic number, version, CRC). Anything else in
 EEPROM, including v1 data, is ignored and the defaults are used: setpoint
-216 °F, Kp 4.5, Ki 0.037, Kd 0.68, beta 0, brew boost on, warm-up 15 min,
+216 °F, Kp 4.5, Ki 0.037, Kd 0.68, beta 0, brew boost off, warm-up 15 min,
 steam 295 °F for 300 s. Those gains match how v1 actually behaved (v1 never
 applied stored gains, and ran its PID with a ~170 ms loop while configured for
 50 ms). Nothing is written to EEPROM until `POST /save` or a setpoint change
@@ -221,20 +229,22 @@ python plot.py --host <broker ip> --csv run.csv
 Suggested order:
 
 1. Let the boiler settle at the brew setpoint (`Ready` true), then run
-   `/autotunestart`. It needs 4–5 oscillation cycles, typically 5–15 minutes,
-   with `Mode` back to `pid` and `TuneState` `done` when finished. Check the
-   new gains in `/json`, then `POST /save`.
-2. Optionally try `beta` around 0.1–0.2 for a faster final approach (in
-   simulation 0.2 reached temperature ~2 min sooner without overshoot, 0.3
-   overshot ~2 °F and 0.5 ~8 °F).
-3. Adjust `boostslope`/`boostms` against a few shots, using the
-   `espresso/shot` events: lower `Drop` and `Overshoot` near 0 is the goal.
+   `/autotunestart`. Don't pull water while it runs. It needs 4–5 oscillation
+   cycles; on a Gaggia Classic (30 s period) that's about 3 minutes. `Mode`
+   goes back to `pid` and `TuneState` to `done` when finished. Check the new
+   gains in `/json`, then `POST /save`.
+2. Optionally try a small `beta` (0.1–0.3) for a faster final approach, and
+   watch for overshoot.
+3. Pull a few shots (or water) and check the `espresso/shot` events. If the
+   drop is too deep, try `boost=1` with a short `boostms` and work up; the
+   goal is a lower `Drop` with `Overshoot` near 0.
 
 ## Tests
 
 `test/` compiles the real sketch on your computer against small stand-ins
 for the Arduino libraries and runs it against a thermal model of the boiler:
-heat-up, warm-up, shots with and without boost, back-to-back shots,
+heat-up, warm-up, shots with and without boost, a water pull with boost
+(the real-machine retrigger), back-to-back shots,
 pump-sense shots, steam (endpoint and physical switch), runaway and sensor
 faults, autotune, settings validation and the firmware-upload heater cut-off.
 
@@ -242,9 +252,10 @@ faults, autotune, settings validation and the firmware-upload heater cut-off.
 make -C test
 ```
 
-Takes a few seconds and needs only a C++17 compiler. The model is rough
-(fitted to one real heat-up), so it catches logic mistakes rather than
-predicting exact temperatures.
+Takes a few seconds and needs only a C++17 compiler. The model is fitted to
+one real Gaggia Classic (relay autotune period and gain, holding duty, a
+heat-up and a water pull), so it catches logic mistakes and gross tuning
+problems rather than predicting exact temperatures.
 
 GitHub Actions (`.github/workflows/build.yml`) runs these and an
 `arduino-cli` compile for the ESP8266 on every push. That compile uses the
